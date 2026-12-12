@@ -414,7 +414,7 @@
 
     <article class="doc" id="docContent">
       <div class="doc-header">
-        <div class="std-pill">Reference Manual &middot; Version 0.3.0</div>
+        <div class="std-pill">Reference Manual &middot; Version 0.3.1</div>
         <h1>localhop Technical Documentation</h1>
         <p class="lead">
           This manual explains how to install, configure, operate, and troubleshoot the localhop CLI client and the localhop relay server.
@@ -437,7 +437,7 @@
         </ul>
         <div class="callout callout-note">
           <span class="callout-title">Note</span>
-          <p>All examples in this manual assume <code>localhop</code> version <code>0.3.0</code>.</p>
+          <p>All examples in this manual assume <code>localhop</code> version <code>0.3.1</code>.</p>
         </div>
       </section>
 
@@ -753,6 +753,12 @@
                 <td>Sets the maximum number of simultaneous active tunnels.</td>
               </tr>
               <tr>
+                <td><code>--max-tunnels-per-ip &lt;N&gt;</code></td>
+                <td><code>LOCALHOP_MAX_TUNNELS_PER_IP</code></td>
+                <td><code>10</code></td>
+                <td>Sets the maximum number of simultaneous active tunnels per client IP (<code>0</code> disables the cap).</td>
+              </tr>
+              <tr>
                 <td><code>--max-body-bytes &lt;B&gt;</code></td>
                 <td><code>LOCALHOP_MAX_BODY_BYTES</code></td>
                 <td><code>52428800</code></td>
@@ -768,7 +774,13 @@
                 <td><code>--rate-limit-rps &lt;N&gt;</code></td>
                 <td><code>LOCALHOP_RATE_LIMIT_RPS</code></td>
                 <td><code>0</code></td>
-                <td>Sets the per-IP HTTP rate limit in requests per second (<code>0</code> disables the limit).</td>
+                <td>Sets the per-IP HTTP and tunnel-registration rate limit in requests per second (<code>0</code> disables the limit).</td>
+              </tr>
+              <tr>
+                <td><code>--trust-proxy</code></td>
+                <td><code>LOCALHOP_TRUST_PROXY</code></td>
+                <td><code>false</code></td>
+                <td>Trusts <code>X-Forwarded-For</code> (last entry), <code>X-Forwarded-Host</code>, and <code>X-Forwarded-Proto</code> headers from a reverse proxy.</td>
               </tr>
             </tbody>
           </table>
@@ -910,7 +922,7 @@ localhop 3000</code></pre>
               <tr><td><code>0x0D</code></td><td><code>WsOpened</code></td><td><code>[tag][JSON]</code></td><td>CLI &rarr; Relay</td></tr>
               <tr><td><code>0x0E</code></td><td><code>WsMessage</code></td><td><code>[tag][req_id: 8B BE][is_bin: 1B][raw Bytes]</code></td><td>Bidirectional</td></tr>
               <tr><td><code>0x0F</code></td><td><code>WsClose</code></td><td><code>[tag][req_id: 8B BE]</code></td><td>Bidirectional</td></tr>
-              <tr><td><code>0x10</code></td><td><code>Cancel</code></td><td><code>[tag][req_id: 8B BE]</code></td><td>Relay &rarr; CLI</td></tr>
+              <tr><td><code>0x10</code></td><td><code>Cancel</code></td><td><code>[tag][req_id: 8B BE]</code></td><td>Bidirectional</td></tr>
               <tr><td><code>0x11</code></td><td><code>RequestInline</code></td><td><code>[tag][req_id: 8B][binary headers][len: 4B][raw Bytes]</code></td><td>Relay &rarr; CLI</td></tr>
               <tr><td><code>0x12</code></td><td><code>ResponseInline</code></td><td><code>[tag][req_id: 8B][status: 2B][lat_us: 8B][binary headers][len: 4B][raw Bytes]</code></td><td>CLI &rarr; Relay</td></tr>
             </tbody>

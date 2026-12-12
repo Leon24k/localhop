@@ -6,7 +6,8 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Frame as HyperFrame;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
@@ -15,8 +16,9 @@ use localhop_protocol::{
     Frame, Hello, ResponseHead, ResponseInline, WsOpened, format_basic_auth_header,
 };
 use localhop_server::{Config, build_router};
-use std::{net::SocketAddr, sync::Arc};
+use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message as TungMsg};
 
 async fn spawn_relay(config: Config) -> (SocketAddr, Arc<localhop_server::AppState>) {
@@ -308,6 +310,9 @@ async fn connect_agent(
                                 .unwrap();
                         });
                     }
+                }
+                Frame::Cancel { req_id } => {
+                    pending_http.remove(&req_id);
                 }
                 Frame::WsOpen(open) => {
                     let req_id = open.req_id;
@@ -844,5 +849,490 @@ async fn emits_cancel_frame_when_public_client_drops_stream_early() {
     assert!(
         got_cancel,
         "expected Frame::Cancel when client dropped stream early"
+    );
+}
+
+#[tokio::test]
+async fn streamed_over_limit_upload_returns_413_and_cancels_upstream() {
+    let cfg = Config {
+        max_body_bytes: 1024,
+        ..Config::default()
+    };
+    let (relay, _state) = spawn_relay(cfg).await;
+
+    let ws_url = format!("ws://{relay}/_localhop/ws");
+    let (ws_stream, _) = connect_async(&ws_url).await.unwrap();
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+    ws_tx
+        .send(TungMsg::Binary(
+            Frame::Hello(Hello {
+                requested_id: Some("streamlim".into()),
+                token: None,
+                basic_auth: None,
+            })
+            .encode()
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let _ = ws_rx.next().await.unwrap().unwrap(); // Welcome
+
+    // Track whether the agent sees Cancel vs RequestEnd
+    let agent_task = tokio::spawn(async move {
+        let mut saw_head = false;
+        let mut saw_cancel = false;
+        let mut saw_end = false;
+        while let Ok(Some(Ok(TungMsg::Binary(raw)))) =
+            tokio::time::timeout(Duration::from_secs(3), ws_rx.next()).await
+        {
+            match Frame::decode(raw).unwrap() {
+                Frame::RequestHead(_) => saw_head = true,
+                Frame::RequestEnd { .. } => {
+                    saw_end = true;
+                    break;
+                }
+                Frame::Cancel { .. } => {
+                    saw_cancel = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (saw_head, saw_cancel, saw_end)
+    });
+
+    // Send a chunked upload (no Content-Length) that exceeds 1024 bytes.
+    type TestStreamBody = StreamBody<ReceiverStream<Result<HyperFrame<Bytes>, Infallible>>>;
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<HyperFrame<Bytes>, Infallible>>(4);
+    let stream_body = StreamBody::new(ReceiverStream::new(chunk_rx));
+    let stream_client: Client<HttpConnector, TestStreamBody> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+
+    tokio::spawn(async move {
+        for _ in 0..3 {
+            if chunk_tx
+                .send(Ok(HyperFrame::data(Bytes::from(vec![b'z'; 512]))))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("http://{relay}/t/streamlim/upload"))
+        .body(stream_body)
+        .unwrap();
+    let resp = stream_client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let (saw_head, saw_cancel, saw_end) = agent_task.await.unwrap();
+    assert!(saw_head, "expected RequestHead to reach tunnel");
+    assert!(
+        saw_cancel,
+        "expected Frame::Cancel when streamed upload exceeded max_body_bytes"
+    );
+    assert!(
+        !saw_end,
+        "must NOT send Frame::RequestEnd when streamed upload exceeded max_body_bytes"
+    );
+}
+
+#[tokio::test]
+async fn aborted_upstream_response_and_tunnel_disconnect_fail_public_body() {
+    let (relay, _state) = spawn_relay(Config::default()).await;
+    let client = http_client();
+
+    // Case A: agent sends ResponseHead + partial chunk + Frame::Cancel (local app died mid-stream)
+    {
+        let ws_url = format!("ws://{relay}/_localhop/ws");
+        let (ws_stream, _) = connect_async(&ws_url).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+        ws_tx
+            .send(TungMsg::Binary(
+                Frame::Hello(Hello {
+                    requested_id: Some("abortresp".into()),
+                    token: None,
+                    basic_auth: None,
+                })
+                .encode()
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let _ = ws_rx.next().await.unwrap().unwrap();
+
+        let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
+        let agent = tokio::spawn(async move {
+            while let Some(Ok(TungMsg::Binary(raw))) = ws_rx.next().await {
+                if let Frame::RequestHead(head) = Frame::decode(raw).unwrap() {
+                    ws_tx
+                        .send(TungMsg::Binary(
+                            Frame::ResponseHead(ResponseHead {
+                                req_id: head.req_id,
+                                status: 200,
+                                headers: vec![],
+                                local_latency_us: 10,
+                            })
+                            .encode()
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    ws_tx
+                        .send(TungMsg::Binary(
+                            Frame::ResponseBody {
+                                req_id: head.req_id,
+                                chunk: Bytes::from_static(b"partial-data"),
+                            }
+                            .encode()
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    let _ = abort_rx.await;
+                    ws_tx
+                        .send(TungMsg::Binary(
+                            Frame::Cancel {
+                                req_id: head.req_id,
+                            }
+                            .encode()
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    // Keep tunnel open briefly so disconnect isn't what aborts the body
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    break;
+                }
+            }
+        });
+
+        let req = Request::builder()
+            .uri(format!("http://{relay}/t/abortresp/file"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let mut resp = client.request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let first_frame = resp.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(first_frame.into_data().unwrap().as_ref(), b"partial-data");
+        let _ = abort_tx.send(());
+        let rest_res = resp.into_body().collect().await;
+        assert!(
+            rest_res.is_err(),
+            "expected aborted public response body on Frame::Cancel, got {rest_res:?}"
+        );
+        agent.await.unwrap();
+    }
+
+    // Case B: tunnel WebSocket drops mid-stream (teardown must fail in-flight downloads)
+    {
+        let ws_url = format!("ws://{relay}/_localhop/ws");
+        let (ws_stream, _) = connect_async(&ws_url).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+        ws_tx
+            .send(TungMsg::Binary(
+                Frame::Hello(Hello {
+                    requested_id: Some("droptunnel".into()),
+                    token: None,
+                    basic_auth: None,
+                })
+                .encode()
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let _ = ws_rx.next().await.unwrap().unwrap();
+
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let agent = tokio::spawn(async move {
+            while let Some(Ok(TungMsg::Binary(raw))) = ws_rx.next().await {
+                if let Frame::RequestHead(head) = Frame::decode(raw).unwrap() {
+                    ws_tx
+                        .send(TungMsg::Binary(
+                            Frame::ResponseHead(ResponseHead {
+                                req_id: head.req_id,
+                                status: 200,
+                                headers: vec![],
+                                local_latency_us: 10,
+                            })
+                            .encode()
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    ws_tx
+                        .send(TungMsg::Binary(
+                            Frame::ResponseBody {
+                                req_id: head.req_id,
+                                chunk: Bytes::from_static(b"before-disconnect"),
+                            }
+                            .encode()
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    let _ = drop_rx.await;
+                    // Drop the WebSocket without sending ResponseEnd
+                    drop(ws_tx);
+                    drop(ws_rx);
+                    break;
+                }
+            }
+        });
+
+        let req = Request::builder()
+            .uri(format!("http://{relay}/t/droptunnel/file"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let mut resp = client.request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let first_frame = resp.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(
+            first_frame.into_data().unwrap().as_ref(),
+            b"before-disconnect"
+        );
+        let _ = drop_tx.send(());
+        let rest_res = resp.into_body().collect().await;
+        assert!(
+            rest_res.is_err(),
+            "expected aborted public response body on tunnel disconnect, got {rest_res:?}"
+        );
+        agent.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn xff_spoofing_blocked_without_trust_proxy_and_uses_last_with_trust_proxy() {
+    let upstream = spawn_upstream().await;
+    let client = http_client();
+
+    // 1. trust_proxy = false (default): rotating spoofed X-Forwarded-For does NOT bypass rate limit
+    {
+        let cfg = Config {
+            rate_limit_rps: 2, // burst = 4
+            trust_proxy: false,
+            ..Config::default()
+        };
+        let (relay, _state) = spawn_relay(cfg).await;
+        let (_url, agent) = connect_agent(
+            relay,
+            upstream,
+            Hello {
+                requested_id: Some("notrust".into()),
+                token: None,
+                basic_auth: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // First request checks that spoofed X-Forwarded-Proto/Host are ignored
+        let echo_req = Request::builder()
+            .method("POST")
+            .uri(format!("http://{relay}/t/notrust/echo"))
+            .header("x-forwarded-for", "10.0.0.1")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "evil.example")
+            .body(Full::new(Bytes::from_static(b"hi")))
+            .unwrap();
+        let echo_resp = client.request(echo_req).await.unwrap();
+        assert_eq!(echo_resp.status(), StatusCode::CREATED);
+        let echo_body = String::from_utf8(
+            echo_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            echo_body.starts_with("http|") && !echo_body.contains("evil.example"),
+            "spoofed x-forwarded-* must be ignored when trust_proxy=false: {echo_body}"
+        );
+
+        let mut saw_429 = false;
+        for i in 2..12 {
+            let req = Request::builder()
+                .uri(format!("http://{relay}/t/notrust/hello"))
+                .header("x-forwarded-for", format!("10.0.0.{i}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(
+            saw_429,
+            "spoofed X-Forwarded-For must not bypass rate limit when trust_proxy=false"
+        );
+        agent.abort();
+    }
+
+    // 2. trust_proxy = true: uses the LAST X-Forwarded-For entry, not the first
+    {
+        let cfg = Config {
+            rate_limit_rps: 2, // burst = 4
+            trust_proxy: true,
+            ..Config::default()
+        };
+        let (relay, _state) = spawn_relay(cfg).await;
+        let (_url, agent) = connect_agent(
+            relay,
+            upstream,
+            Hello {
+                requested_id: Some("trust".into()),
+                token: None,
+                basic_auth: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut saw_429 = false;
+        for i in 1..12 {
+            let req = Request::builder()
+                .uri(format!("http://{relay}/t/trust/hello"))
+                .header("x-forwarded-for", format!("198.51.100.{i}, 203.0.113.9"))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(
+            saw_429,
+            "expected 429 when LAST X-Forwarded-For entry is constant"
+        );
+
+        // A different LAST entry still has fresh tokens
+        let other_ip_req = Request::builder()
+            .uri(format!("http://{relay}/t/trust/hello"))
+            .header("x-forwarded-for", "198.51.100.1, 203.0.113.42")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = client.request(other_ip_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        agent.abort();
+    }
+}
+
+#[tokio::test]
+async fn per_ip_tunnel_cap_rejects_excess_and_frees_slot_on_disconnect() {
+    let upstream = spawn_upstream().await;
+    let cfg = Config {
+        max_tunnels: 100,
+        max_tunnels_per_ip: 2,
+        ..Config::default()
+    };
+    let (relay, state) = spawn_relay(cfg).await;
+
+    let (_u1, agent1) = connect_agent(
+        relay,
+        upstream,
+        Hello {
+            requested_id: Some("cap1".into()),
+            token: None,
+            basic_auth: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (_u2, agent2) = connect_agent(
+        relay,
+        upstream,
+        Hello {
+            requested_id: Some("cap2".into()),
+            token: None,
+            basic_auth: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.active_tunnels(), 2);
+
+    // 3rd tunnel from same IP is rejected with a transient (non-fatal) error frame
+    let err = connect_agent(
+        relay,
+        upstream,
+        Hello {
+            requested_id: Some("cap3".into()),
+            token: None,
+            basic_auth: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("per-ip"), "unexpected error message: {err}");
+    assert!(!err.contains("unauthorized"));
+    assert!(!err.contains("invalid tunnel id"));
+    assert!(!err.contains("invalid basic_auth"));
+
+    // Disconnect one tunnel and wait for relay teardown to free its slot
+    agent1.abort();
+    for _ in 0..50 {
+        if state.active_tunnels() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.active_tunnels(), 1);
+
+    // Now a new tunnel from the same IP succeeds
+    let (_u3, agent3) = connect_agent(
+        relay,
+        upstream,
+        Hello {
+            requested_id: Some("cap3".into()),
+            token: None,
+            basic_auth: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.active_tunnels(), 2);
+
+    agent2.abort();
+    agent3.abort();
+}
+
+#[tokio::test]
+async fn tunnel_registration_respects_per_ip_rate_limiter() {
+    let cfg = Config {
+        rate_limit_rps: 1, // burst = 2
+        ..Config::default()
+    };
+    let (relay, _state) = spawn_relay(cfg).await;
+    let ws_url = format!("ws://{relay}/_localhop/ws");
+
+    let mut saw_429 = false;
+    for _ in 0..6 {
+        match connect_async(&ws_url).await {
+            Ok((mut ws, _)) => {
+                let _ = ws.close(None).await;
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                if resp.status() == StatusCode::TOO_MANY_REQUESTS =>
+            {
+                saw_429 = true;
+                break;
+            }
+            Err(e) => panic!("unexpected ws connect error: {e}"),
+        }
+    }
+    assert!(
+        saw_429,
+        "expected HTTP 429 when exceeding rate_limit_rps on /_localhop/ws"
     );
 }

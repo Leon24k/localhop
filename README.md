@@ -262,9 +262,11 @@ Tunnels will automatically be issued clean subdomain URLs like `https://myapp.ho
 | `--auth-token <SECRET>` | `LOCALHOP_AUTH_TOKEN` | none | Require constant-time token authentication from CLI clients |
 | `--timeout-secs <SECS>` | `LOCALHOP_TIMEOUT_SECS` | `60` | Upstream response timeout |
 | `--max-tunnels <N>` | `LOCALHOP_MAX_TUNNELS` | `1000` | Maximum simultaneous active tunnels |
+| `--max-tunnels-per-ip <N>` | `LOCALHOP_MAX_TUNNELS_PER_IP` | `10` | Maximum simultaneous active tunnels per client IP (`0` = unlimited) |
 | `--max-body-bytes <B>` | `LOCALHOP_MAX_BODY_BYTES` | `52428800` | Maximum HTTP request body size (`50 MiB` default) |
 | `--idle-timeout-secs <S>` | `LOCALHOP_IDLE_TIMEOUT_SECS` | `45` | Evict dead/zombie tunnels after idle timeout |
-| `--rate-limit-rps <N>` | `LOCALHOP_RATE_LIMIT_RPS` | `0` | Per-IP HTTP rate limit in requests/sec (`0` = unlimited) |
+| `--rate-limit-rps <N>` | `LOCALHOP_RATE_LIMIT_RPS` | `0` | Per-IP HTTP and tunnel-registration rate limit in requests/sec (`0` = unlimited) |
+| `--trust-proxy` | `LOCALHOP_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` (last entry), `X-Forwarded-Host`, and `X-Forwarded-Proto` from a reverse proxy |
 
 ---
 

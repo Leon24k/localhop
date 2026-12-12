@@ -39,14 +39,52 @@ else
   fi
 fi
 
+if command -v sha256sum >/dev/null 2>&1; then
+  compute_sha256() { sha256sum "$1" | awk '{print tolower($1)}'; }
+elif command -v shasum >/dev/null 2>&1; then
+  compute_sha256() { shasum -a 256 "$1" | awk '{print tolower($1)}'; }
+else
+  echo "Error: neither sha256sum nor shasum is installed; cannot verify download checksum." >&2
+  exit 1
+fi
+
 ARCHIVE="${BIN_NAME}-${TAG}-${TARGET}.tar.gz"
-URL="https://github.com/${REPO}/releases/download/${TAG}/${ARCHIVE}"
+BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+URL="${BASE_URL}/${ARCHIVE}"
+SUMS_URL="${BASE_URL}/SHA256SUMS.txt"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Downloading ${BIN_NAME} ${TAG} (${TARGET})..."
 curl -fsSL "$URL" -o "${TMP_DIR}/${ARCHIVE}"
+curl -fsSL "$SUMS_URL" -o "${TMP_DIR}/SHA256SUMS.txt"
+
+EXPECTED_SHA="$(awk -v file="$ARCHIVE" '
+  {
+    sub(/\r$/, "")
+    name = $2
+    sub(/^\*/, "", name)
+    if (name == file && length($1) == 64 && $1 ~ /^[0-9A-Fa-f]+$/) {
+      print tolower($1)
+      exit
+    }
+  }
+' "${TMP_DIR}/SHA256SUMS.txt")"
+
+if [ -z "$EXPECTED_SHA" ]; then
+  echo "Error: checksum for ${ARCHIVE} not found in SHA256SUMS.txt for release ${TAG}." >&2
+  exit 1
+fi
+
+ACTUAL_SHA="$(compute_sha256 "${TMP_DIR}/${ARCHIVE}")"
+if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+  echo "Error: SHA-256 checksum mismatch for ${ARCHIVE}." >&2
+  echo "  expected: ${EXPECTED_SHA}" >&2
+  echo "  actual:   ${ACTUAL_SHA}" >&2
+  exit 1
+fi
+
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
 
 mkdir -p "$INSTALL_DIR"

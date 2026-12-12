@@ -4,6 +4,23 @@ All notable changes to `localhop` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-13
+
+### Fixed
+- **Truncated body integrity across relay and CLI:**
+  - Streaming uploads that exceed `--max-body-bytes` now send `Frame::Cancel` (instead of `Frame::RequestEnd`) so the local app does not receive a cut-off request as complete, and return `413 Payload Too Large` to the public client. Public upload read errors also cancel rather than terminating cleanly.
+  - Streaming local responses that fail mid-body now send `Frame::Cancel` (instead of `Frame::ResponseEnd`), causing `localhop-server` to abort the public HTTP response body with an error rather than delivering a short body as complete.
+  - Inline local response body read errors now return `502 Bad Gateway` and record an error in the Inspector instead of serving an empty body with the original status.
+  - Tunnel teardown on `localhop-server` now fails all in-flight streamed downloads with an I/O error before clearing pending entries.
+- **CLI half-open relay detection:** `localhop` now applies a 20-second read timeout to the relay WebSocket loop, ends the session if the 5-second ping sender fails, and aborts all in-flight HTTP forwarding tasks on disconnect.
+
+### Security
+- **Reverse-proxy header trust (`--trust-proxy` / `LOCALHOP_TRUST_PROXY`, default `false`):** `localhop-server` no longer trusts client-supplied `X-Forwarded-For`, `X-Forwarded-Host`, or `X-Forwarded-Proto` headers unless `--trust-proxy` is enabled (enabled in `render.yaml`). When enabled, rate limiting uses the last `X-Forwarded-For` entry appended by the nearest proxy.
+- **Bounded rate-limiter eviction:** `IpRateLimiter` now throttles expired-entry sweeps to at most once per second and refuses unbounded map growth when at capacity.
+- **Tunnel registration limits:** Added per-IP simultaneous tunnel caps (`--max-tunnels-per-ip` / `LOCALHOP_MAX_TUNNELS_PER_IP`, default `10`, `0` = unlimited), atomic global `max_tunnels` slot reservation, and per-IP rate limiting on `/_localhop/ws`.
+- **Installer SHA-256 verification:** Both `npm/localhop/install.js` and `scripts/install.sh` now download `SHA256SUMS.txt` from the GitHub Release and verify the archive SHA-256 checksum before extracting.
+- **Inspector DNS-rebinding protection:** All local Inspector routes (`/`, `/api/state`, `/api/events`, and POST endpoints) now reject requests with `403 Forbidden` unless the `Host` header exactly matches `127.0.0.1:<port>`, `localhost:<port>`, or `[::1]:<port>`.
+
 ## [0.3.0] - 2026-11-23
 
 ### Added

@@ -145,7 +145,8 @@ pub enum Frame {
     WsClose {
         req_id: u64,
     },
-    /// Sent by the relay when the public client disconnects before a stream completes.
+    /// Sent by either peer to abort an in-flight HTTP stream (e.g. public client
+    /// disconnected, upload failed/exceeded limit, or local upstream body failed mid-stream).
     Cancel {
         req_id: u64,
     },

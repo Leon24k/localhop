@@ -1,9 +1,10 @@
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{
-        Html, IntoResponse,
+        Html, IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post},
@@ -157,6 +158,11 @@ impl InspectorHub {
     pub fn broadcast_chaos(&self, chaos: ChaosConfig) {
         let _ = self.events_tx.send(InspectorEvent::Chaos { chaos });
     }
+
+    #[cfg(test)]
+    pub async fn records_snapshot_for_test(&self) -> Vec<TrafficRecord> {
+        self.records.read().await.iter().cloned().collect()
+    }
 }
 
 pub fn now_millis() -> u64 {
@@ -240,6 +246,97 @@ mod tests {
         let rendered = format_body_preview_with_encoding(&gz, gz.len(), Some("gzip"));
         assert_eq!(rendered, r#"{"ok":true,"compressed":"gzip"}"#);
     }
+
+    #[test]
+    fn host_header_blocks_dns_rebinding() {
+        let make_headers = |hosts: &[&str]| {
+            let mut h = HeaderMap::new();
+            for val in hosts {
+                h.append(
+                    http::header::HOST,
+                    http::HeaderValue::from_str(val).unwrap(),
+                );
+            }
+            h
+        };
+
+        assert!(is_allowed_local_host(
+            &make_headers(&["127.0.0.1:4040"]),
+            4040
+        ));
+        assert!(is_allowed_local_host(
+            &make_headers(&["localhost:4040"]),
+            4040
+        ));
+        assert!(is_allowed_local_host(&make_headers(&["[::1]:4040"]), 4040));
+
+        assert!(!is_allowed_local_host(&make_headers(&[]), 4040));
+        assert!(!is_allowed_local_host(
+            &make_headers(&["evil.com:4040"]),
+            4040
+        ));
+        assert!(!is_allowed_local_host(
+            &make_headers(&["localhost.evil.com:4040"]),
+            4040
+        ));
+        assert!(!is_allowed_local_host(
+            &make_headers(&["127.0.0.1:9999"]),
+            4040
+        ));
+        assert!(!is_allowed_local_host(&make_headers(&["localhost"]), 4040));
+        assert!(!is_allowed_local_host(
+            &make_headers(&["127.0.0.1:4040", "evil.com:4040"]),
+            4040
+        ));
+    }
+
+    #[tokio::test]
+    async fn inspector_routes_enforce_host_header() {
+        use http_body_util::Full;
+        use hyper_util::{
+            client::legacy::{Client, connect::HttpConnector},
+            rt::TokioExecutor,
+        };
+
+        let chaos = ChaosController::new(ChaosConfig::default());
+        let fwd = LocalForwarder::new("127.0.0.1".into(), 3000, false, true, vec![], chaos.clone());
+        let hub = InspectorHub::new("http://127.0.0.1:3000".into(), "ws://127.0.0.1:8080".into());
+        let addr = start_inspector_server(0, hub, vec![fwd], chaos)
+            .await
+            .unwrap();
+        let port = addr.port();
+
+        let client: Client<HttpConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+
+        for path in ["/", "/api/state", "/api/events"] {
+            let bad_req = http::Request::builder()
+                .uri(format!("http://{addr}{path}"))
+                .header(http::header::HOST, format!("rebind.evil.test:{port}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = client.request(bad_req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for DNS-rebinding Host on {path}"
+            );
+        }
+
+        for path in ["/", "/api/state"] {
+            let good_req = http::Request::builder()
+                .uri(format!("http://{addr}{path}"))
+                .header(http::header::HOST, format!("127.0.0.1:{port}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = client.request(good_req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected 200 for valid local Host on {path}"
+            );
+        }
+    }
 }
 
 struct InspectorAppState {
@@ -268,6 +365,34 @@ struct ReplayRequest {
     target: Option<String>,
 }
 
+/// Guards all inspector routes against DNS-rebinding attacks.
+fn is_allowed_local_host(headers: &HeaderMap, port: u16) -> bool {
+    let mut hosts = headers.get_all(http::header::HOST).iter();
+    let Some(first) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return false;
+    }
+    let Ok(host) = first.to_str() else {
+        return false;
+    };
+    host == format!("127.0.0.1:{port}")
+        || host == format!("localhost:{port}")
+        || host == format!("[::1]:{port}")
+}
+
+async fn require_local_host(
+    State(state): State<Arc<InspectorAppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_allowed_local_host(req.headers(), state.bound_port) {
+        return (StatusCode::FORBIDDEN, "invalid Host header").into_response();
+    }
+    next.run(req).await
+}
+
 /// Guards mutating localhost APIs against cross-origin browser CSRF.
 fn is_allowed_local_origin(headers: &HeaderMap, port: u16) -> bool {
     let Some(origin) = headers
@@ -280,6 +405,18 @@ fn is_allowed_local_origin(headers: &HeaderMap, port: u16) -> bool {
     origin == format!("http://127.0.0.1:{port}")
         || origin == format!("http://localhost:{port}")
         || origin == format!("http://[::1]:{port}")
+}
+
+fn build_inspector_router(state: Arc<InspectorAppState>) -> Router {
+    Router::new()
+        .route("/", get(|| async { Html(INSPECTOR_HTML) }))
+        .route("/api/state", get(get_state))
+        .route("/api/events", get(sse_events))
+        .route("/api/replay", post(replay_handler))
+        .route("/api/chaos", post(chaos_handler))
+        .route("/api/clear", post(clear_handler))
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(state, require_local_host))
 }
 
 pub async fn start_inspector_server(
@@ -299,14 +436,7 @@ pub async fn start_inspector_server(
         bound_port: local_addr.port(),
     });
 
-    let app = Router::new()
-        .route("/", get(|| async { Html(INSPECTOR_HTML) }))
-        .route("/api/state", get(get_state))
-        .route("/api/events", get(sse_events))
-        .route("/api/replay", post(replay_handler))
-        .route("/api/chaos", post(chaos_handler))
-        .route("/api/clear", post(clear_handler))
-        .with_state(state);
+    let app = build_inspector_router(state);
 
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;

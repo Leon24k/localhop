@@ -26,7 +26,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -76,6 +76,10 @@ pub struct Config {
     #[arg(long, env = "LOCALHOP_MAX_TUNNELS", default_value_t = 1000)]
     pub max_tunnels: usize,
 
+    /// Maximum simultaneous active tunnels allowed per client IP (0 = unlimited)
+    #[arg(long, env = "LOCALHOP_MAX_TUNNELS_PER_IP", default_value_t = 10)]
+    pub max_tunnels_per_ip: usize,
+
     /// Maximum allowed HTTP request body size in bytes (default: 50 MiB)
     #[arg(long, env = "LOCALHOP_MAX_BODY_BYTES", default_value_t = 52_428_800)]
     pub max_body_bytes: u64,
@@ -87,6 +91,10 @@ pub struct Config {
     /// Per-IP HTTP request rate limit in requests/sec (0 = unlimited)
     #[arg(long, env = "LOCALHOP_RATE_LIMIT_RPS", default_value_t = 0)]
     pub rate_limit_rps: u32,
+
+    /// Trust X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Proto from a reverse proxy
+    #[arg(long, env = "LOCALHOP_TRUST_PROXY", default_value_t = false)]
+    pub trust_proxy: bool,
 }
 
 impl Default for Config {
@@ -99,9 +107,11 @@ impl Default for Config {
             auth_token: None,
             timeout_secs: 60,
             max_tunnels: 1000,
+            max_tunnels_per_ip: 10,
             max_body_bytes: 52_428_800,
             idle_timeout_secs: 45,
             rate_limit_rps: 0,
+            trust_proxy: false,
         }
     }
 }
@@ -115,6 +125,8 @@ struct IpRateLimiter {
     rps: f64,
     burst: f64,
     buckets: DashMap<IpAddr, TokenBucket>,
+    started_at: Instant,
+    last_sweep_ms: AtomicU64,
 }
 
 impl IpRateLimiter {
@@ -125,22 +137,14 @@ impl IpRateLimiter {
             rps: rps_f,
             burst,
             buckets: DashMap::new(),
+            started_at: Instant::now(),
+            last_sweep_ms: AtomicU64::new(0),
         }
     }
 
-    fn allow(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        if self.buckets.len() > MAX_TRACKED_RATE_LIMIT_IPS {
-            self.buckets
-                .retain(|_, b| now.duration_since(b.last_refill) < Duration::from_secs(60));
-        }
-
-        let mut entry = self.buckets.entry(ip).or_insert_with(|| TokenBucket {
-            tokens: self.burst,
-            last_refill: now,
-        });
+    fn consume_token(entry: &mut TokenBucket, now: Instant, rps: f64, burst: f64) -> bool {
         let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
-        entry.tokens = (entry.tokens + elapsed * self.rps).min(self.burst);
+        entry.tokens = (entry.tokens + elapsed * rps).min(burst);
         entry.last_refill = now;
 
         if entry.tokens >= 1.0 {
@@ -149,6 +153,36 @@ impl IpRateLimiter {
         } else {
             false
         }
+    }
+
+    fn allow(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        if let Some(mut entry) = self.buckets.get_mut(&ip) {
+            return Self::consume_token(&mut entry, now, self.rps, self.burst);
+        }
+
+        if self.buckets.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
+            let now_ms = now.duration_since(self.started_at).as_millis() as u64 + 1_000;
+            let last = self.last_sweep_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last) >= 1_000
+                && self
+                    .last_sweep_ms
+                    .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.buckets
+                    .retain(|_, b| now.duration_since(b.last_refill) < Duration::from_secs(60));
+            }
+            if self.buckets.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
+                return false;
+            }
+        }
+
+        let mut entry = self.buckets.entry(ip).or_insert_with(|| TokenBucket {
+            tokens: self.burst,
+            last_refill: now,
+        });
+        Self::consume_token(&mut entry, now, self.rps, self.burst)
     }
 }
 
@@ -203,7 +237,7 @@ impl Stream for CancelOnDropStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let res = Pin::new(&mut self.inner).poll_next(cx);
-        if matches!(res, Poll::Ready(None)) {
+        if matches!(res, Poll::Ready(None | Some(Err(_)))) {
             self.completed = true;
         }
         res
@@ -228,9 +262,76 @@ impl Drop for CancelOnDropStream {
 pub struct AppState {
     pub config: Config,
     tunnels: DashMap<String, Arc<TunnelSession>>,
+    tunnels_per_ip: DashMap<IpAddr, usize>,
+    reserved_tunnels: AtomicUsize,
     rate_limiter: Option<IpRateLimiter>,
     total_requests: AtomicU64,
     started_at: Instant,
+}
+
+struct TunnelSlotGuard {
+    state: Arc<AppState>,
+    per_ip: Option<IpAddr>,
+    tunnel_id: Option<String>,
+}
+
+impl Drop for TunnelSlotGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.tunnel_id.take() {
+            self.state.tunnels.remove(&id);
+        }
+        if let Some(ip) = self.per_ip.take() {
+            use dashmap::mapref::entry::Entry;
+            if let Entry::Occupied(mut o) = self.state.tunnels_per_ip.entry(ip) {
+                if *o.get() <= 1 {
+                    o.remove();
+                } else {
+                    *o.get_mut() -= 1;
+                }
+            }
+        }
+        self.state.reserved_tunnels.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_reserve_global_tunnel(state: &AppState) -> bool {
+    let max = state.config.max_tunnels;
+    let mut cur = state.reserved_tunnels.load(Ordering::Acquire);
+    loop {
+        if cur >= max {
+            return false;
+        }
+        match state.reserved_tunnels.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn try_reserve_per_ip_tunnel(state: &AppState, ip: IpAddr) -> bool {
+    let limit = state.config.max_tunnels_per_ip;
+    if limit == 0 {
+        return true;
+    }
+    use dashmap::mapref::entry::Entry;
+    match state.tunnels_per_ip.entry(ip) {
+        Entry::Occupied(mut o) => {
+            if *o.get() >= limit {
+                return false;
+            }
+            *o.get_mut() += 1;
+            true
+        }
+        Entry::Vacant(v) => {
+            v.insert(1);
+            true
+        }
+    }
 }
 
 impl AppState {
@@ -262,6 +363,8 @@ pub fn build_router(config: Config) -> (Router, Arc<AppState>) {
     let state = Arc::new(AppState {
         config,
         tunnels: DashMap::new(),
+        tunnels_per_ip: DashMap::new(),
+        reserved_tunnels: AtomicUsize::new(0),
         rate_limiter,
         total_requests: AtomicU64::new(0),
         started_at: Instant::now(),
@@ -295,32 +398,56 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
 async fn ws_handler(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
+    extensions: http::Extensions,
     State(state): State<Arc<AppState>>,
 ) -> Response {
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let client_ip = extract_client_ip(&headers, peer_ip, state.config.trust_proxy);
+    if let Some(limiter) = &state.rate_limiter
+        && let Some(ip) = client_ip
+        && !limiter.allow(ip)
+    {
+        return Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(http::header::RETRY_AFTER, "1")
+            .body(Body::from("localhop: rate limit exceeded"))
+            .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response());
+    }
+
     let inferred_base = infer_public_base(&headers, &state.config);
-    ws.on_upgrade(move |socket| handle_tunnel_socket(socket, state, inferred_base))
+    ws.on_upgrade(move |socket| handle_tunnel_socket(socket, state, inferred_base, client_ip))
 }
 
 fn infer_public_base(headers: &HeaderMap, config: &Config) -> String {
     if let Some(url) = &config.public_url {
         return url.trim_end_matches('/').to_string();
     }
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(http::header::HOST))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("127.0.0.1:8080");
+    let host = if config.trust_proxy {
+        headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(http::header::HOST))
+    } else {
+        headers.get(http::header::HOST)
+    }
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or("127.0.0.1:8080");
 
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_else(|| {
-            if host.starts_with("localhost") || host.starts_with("127.0.0.1") {
-                "http"
-            } else {
-                "https"
-            }
-        });
+    let proto = if config.trust_proxy {
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        if host.starts_with("localhost") || host.starts_with("127.0.0.1") {
+            "http"
+        } else {
+            "https"
+        }
+    });
 
     format!("{proto}://{host}")
 }
@@ -346,7 +473,12 @@ fn generate_tunnel_id() -> String {
         .collect()
 }
 
-async fn handle_tunnel_socket(socket: WebSocket, state: Arc<AppState>, inferred_base: String) {
+async fn handle_tunnel_socket(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    inferred_base: String,
+    client_ip: Option<IpAddr>,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let hello = match tokio::time::timeout(Duration::from_secs(10), ws_rx.next()).await {
@@ -376,7 +508,14 @@ async fn handle_tunnel_socket(socket: WebSocket, state: Arc<AppState>, inferred_
         }
     }
 
-    if state.tunnels.len() >= state.config.max_tunnels {
+    if let Some(ref creds) = hello.basic_auth
+        && !creds.contains(':')
+    {
+        let _ = send_error_frame(&mut ws_tx, "invalid basic_auth format: expected user:pass").await;
+        return;
+    }
+
+    if !try_reserve_global_tunnel(&state) {
         let _ = send_error_frame(
             &mut ws_tx,
             "relay capacity reached: too many active tunnels",
@@ -385,11 +524,24 @@ async fn handle_tunnel_socket(socket: WebSocket, state: Arc<AppState>, inferred_
         return;
     }
 
-    if let Some(ref creds) = hello.basic_auth
-        && !creds.contains(':')
+    let mut slot_guard = TunnelSlotGuard {
+        state: state.clone(),
+        per_ip: None,
+        tunnel_id: None,
+    };
+
+    if state.config.max_tunnels_per_ip > 0
+        && let Some(ip) = client_ip
     {
-        let _ = send_error_frame(&mut ws_tx, "invalid basic_auth format: expected user:pass").await;
-        return;
+        if !try_reserve_per_ip_tunnel(&state, ip) {
+            let _ = send_error_frame(
+                &mut ws_tx,
+                "per-ip tunnel limit reached: too many active tunnels from your ip",
+            )
+            .await;
+            return;
+        }
+        slot_guard.per_ip = Some(ip);
     }
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(OUTBOUND_CHANNEL_CAPACITY);
@@ -405,6 +557,7 @@ async fn handle_tunnel_socket(socket: WebSocket, state: Arc<AppState>, inferred_
             return;
         }
     };
+    slot_guard.tunnel_id = Some(tunnel_id.clone());
 
     let public_url = build_public_url(&tunnel_id, &inferred_base, &state.config);
     info!(tunnel_id = %tunnel_id, public_url = %public_url, "tunnel connected");
@@ -416,7 +569,6 @@ async fn handle_tunnel_socket(socket: WebSocket, state: Arc<AppState>, inferred_
     if let Ok(bytes) = welcome.encode()
         && ws_tx.send(Message::Binary(bytes)).await.is_err()
     {
-        state.tunnels.remove(&tunnel_id);
         return;
     }
 
@@ -497,6 +649,23 @@ async fn handle_tunnel_socket(socket: WebSocket, state: Arc<AppState>, inferred_
                 Ok(Frame::ResponseEnd { req_id }) => {
                     session.pending_http.remove(&req_id);
                 }
+                Ok(Frame::Cancel { req_id }) => {
+                    if let Some((_, PendingHttp::Streaming(body_tx))) =
+                        session.pending_http.remove(&req_id)
+                    {
+                        let err = std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "upstream response aborted",
+                        );
+                        if let Err(mpsc::error::TrySendError::Full(item)) =
+                            body_tx.try_send(Err(err))
+                        {
+                            tokio::spawn(async move {
+                                let _ = body_tx.send(item).await;
+                            });
+                        }
+                    }
+                }
                 Ok(Frame::WsOpened(opened)) => {
                     if let Some(mut entry) = session.pending_ws.get_mut(&opened.req_id)
                         && let Some(tx) = entry.opened_tx.take()
@@ -536,7 +705,23 @@ async fn handle_tunnel_socket(socket: WebSocket, state: Arc<AppState>, inferred_
         }
     }
 
-    state.tunnels.remove(&tunnel_id);
+    drop(slot_guard);
+    for entry in session.pending_http.iter() {
+        if let PendingHttp::Streaming(body_tx) = entry.value() {
+            let err = std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "tunnel disconnected mid-response",
+            );
+            // A slow public client usually has a full buffer here; the error must
+            // still arrive after the buffered chunks, or the body ends cleanly.
+            if let Err(mpsc::error::TrySendError::Full(item)) = body_tx.try_send(Err(err)) {
+                let body_tx = body_tx.clone();
+                tokio::spawn(async move {
+                    let _ = body_tx.send(item).await;
+                });
+            }
+        }
+    }
     session.pending_http.clear();
     session.pending_ws.clear();
     writer_handle.abort();
@@ -694,19 +879,24 @@ fn unauthorized_basic_response() -> Response {
         .unwrap_or_else(|_| StatusCode::UNAUTHORIZED.into_response())
 }
 
-fn extract_client_ip(req: &Request<Body>) -> Option<IpAddr> {
-    if let Some(xff) = req
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        && let Some(first) = xff.split(',').next()
-        && let Ok(ip) = first.trim().parse::<IpAddr>()
+fn extract_client_ip(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    trust_proxy: bool,
+) -> Option<IpAddr> {
+    if trust_proxy
+        && let Some(ip) = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .map(str::trim)
+            .rfind(|s| !s.is_empty())
+            .and_then(|last| last.parse::<IpAddr>().ok())
     {
         return Some(ip);
     }
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip())
+    peer_ip
 }
 
 fn rewrite_location_for_path_prefix(val: &str, path_prefix: &str) -> String {
@@ -723,10 +913,18 @@ fn collect_forwarded_headers(
     headers: &HeaderMap,
     peer_ip: Option<String>,
     tunnel_id: &str,
+    trust_proxy: bool,
 ) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::with_capacity(headers.len() + 4);
     for (name, val) in headers {
         if is_hop_by_hop_header(name.as_str()) {
+            continue;
+        }
+        if !trust_proxy
+            && (name.as_str().eq_ignore_ascii_case("x-forwarded-proto")
+                || name.as_str().eq_ignore_ascii_case("x-forwarded-host")
+                || name.as_str().eq_ignore_ascii_case("x-forwarded-for"))
+        {
             continue;
         }
         if let Ok(v) = val.to_str() {
@@ -734,8 +932,8 @@ fn collect_forwarded_headers(
         }
     }
 
-    let has_proto = headers.contains_key("x-forwarded-proto");
-    let has_host = headers.contains_key("x-forwarded-host");
+    let has_proto = trust_proxy && headers.contains_key("x-forwarded-proto");
+    let has_host = trust_proxy && headers.contains_key("x-forwarded-host");
 
     if !has_host
         && let Some(host) = headers
@@ -757,13 +955,17 @@ fn collect_forwarded_headers(
         out.push(("x-forwarded-proto".to_string(), proto.to_string()));
     }
     if let Some(ip) = peer_ip {
-        let existing = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| format!("{v}, {ip}"))
-            .unwrap_or(ip);
+        let xff_val = if trust_proxy {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| format!("{v}, {ip}"))
+                .unwrap_or(ip)
+        } else {
+            ip
+        };
         out.retain(|(k, _)| !k.eq_ignore_ascii_case("x-forwarded-for"));
-        out.push(("x-forwarded-for".to_string(), existing));
+        out.push(("x-forwarded-for".to_string(), xff_val));
     }
     out.push(("x-localhop-tunnel-id".to_string(), tunnel_id.to_string()));
     out
@@ -804,6 +1006,11 @@ fn apply_response_headers(
     }
 }
 
+enum UploadError {
+    PayloadTooLarge,
+    ReadError,
+}
+
 async fn proxy_to_tunnel(
     state: Arc<AppState>,
     tunnel_id: &str,
@@ -811,8 +1018,13 @@ async fn proxy_to_tunnel(
     path_prefix: Option<&str>,
     req: Request<Body>,
 ) -> Response {
+    let peer_addr = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+
     if let Some(limiter) = &state.rate_limiter
-        && let Some(ip) = extract_client_ip(&req)
+        && let Some(ip) = extract_client_ip(req.headers(), peer_addr, state.config.trust_proxy)
         && !limiter.allow(ip)
     {
         return Response::builder()
@@ -861,13 +1073,11 @@ async fn proxy_to_tunnel(
     state.total_requests.fetch_add(1, Ordering::Relaxed);
     let req_id = session.next_req_id.fetch_add(1, Ordering::Relaxed);
 
-    let peer_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().to_string());
+    let peer_ip = peer_addr.map(|ip| ip.to_string());
 
     let (parts, mut body) = req.into_parts();
-    let headers = collect_forwarded_headers(&parts.headers, peer_ip, tunnel_id);
+    let headers =
+        collect_forwarded_headers(&parts.headers, peer_ip, tunnel_id, state.config.trust_proxy);
     let method = parts.method.as_str().to_string();
 
     let (resp_tx, resp_rx) = oneshot::channel();
@@ -880,6 +1090,8 @@ async fn proxy_to_tunnel(
         && declared_len
             .or_else(|| body.size_hint().exact())
             .is_some_and(|n| n <= INLINE_BODY_LIMIT as u64);
+
+    let mut upload_err_rx: Option<oneshot::Receiver<UploadError>> = None;
 
     if is_empty {
         // Fast path 1: empty-body request -> 1 single binary frame
@@ -911,6 +1123,17 @@ async fn proxy_to_tunnel(
                 return (StatusCode::BAD_REQUEST, "failed to read request body").into_response();
             }
         };
+        if collected.len() as u64 > state.config.max_body_bytes {
+            session.pending_http.remove(&req_id);
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "localhop: request body exceeds limit of {} bytes",
+                    state.config.max_body_bytes
+                ),
+            )
+                .into_response();
+        }
         let Ok(encoded) = Frame::RequestInline(RequestInline {
             req_id,
             method,
@@ -952,6 +1175,9 @@ async fn proxy_to_tunnel(
             return (StatusCode::BAD_GATEWAY, "tunnel disconnected").into_response();
         }
 
+        let (err_tx, err_rx) = oneshot::channel();
+        upload_err_rx = Some(err_rx);
+
         let outbound_tx = session.outbound_tx.clone();
         let max_body = state.config.max_body_bytes;
         tokio::spawn(async move {
@@ -964,7 +1190,11 @@ async fn proxy_to_tunnel(
                         {
                             streamed = streamed.saturating_add(data.len() as u64);
                             if streamed > max_body {
-                                break;
+                                if let Ok(cancel) = (Frame::Cancel { req_id }).encode() {
+                                    let _ = outbound_tx.send(cancel).await;
+                                }
+                                let _ = err_tx.send(UploadError::PayloadTooLarge);
+                                return;
                             }
                             if let Ok(bytes) = (Frame::RequestBody {
                                 req_id,
@@ -977,7 +1207,13 @@ async fn proxy_to_tunnel(
                             }
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        if let Ok(cancel) = (Frame::Cancel { req_id }).encode() {
+                            let _ = outbound_tx.send(cancel).await;
+                        }
+                        let _ = err_tx.send(UploadError::ReadError);
+                        return;
+                    }
                 }
             }
             if let Ok(end) = (Frame::RequestEnd { req_id }).encode() {
@@ -987,11 +1223,45 @@ async fn proxy_to_tunnel(
     }
 
     let timeout = Duration::from_secs(state.config.timeout_secs);
-    let incoming = match tokio::time::timeout(timeout, resp_rx).await {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(_)) => {
+    let wait_resp = async {
+        if let Some(mut err_rx) = upload_err_rx {
+            tokio::pin!(resp_rx);
+            tokio::select! {
+                res = &mut resp_rx => Ok(res),
+                err = &mut err_rx => match err {
+                    Ok(upload_err) => Err(upload_err),
+                    Err(_) => Ok(resp_rx.await),
+                }
+            }
+        } else {
+            Ok(resp_rx.await)
+        }
+    };
+
+    let incoming = match tokio::time::timeout(timeout, wait_resp).await {
+        Ok(Ok(Ok(resp))) => resp,
+        Ok(Ok(Err(_))) => {
             session.pending_http.remove(&req_id);
             return (StatusCode::BAD_GATEWAY, "tunnel closed before response").into_response();
+        }
+        Ok(Err(UploadError::PayloadTooLarge)) => {
+            session.pending_http.remove(&req_id);
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "localhop: request body exceeds limit of {} bytes",
+                    state.config.max_body_bytes
+                ),
+            )
+                .into_response();
+        }
+        Ok(Err(UploadError::ReadError)) => {
+            session.pending_http.remove(&req_id);
+            return (
+                StatusCode::BAD_REQUEST,
+                "localhop: failed to read request body",
+            )
+                .into_response();
         }
         Err(_) => {
             session.pending_http.remove(&req_id);
@@ -1053,7 +1323,8 @@ async fn proxy_ws_to_tunnel(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip().to_string());
-    let headers = collect_forwarded_headers(req.headers(), peer_ip, tunnel_id);
+    let headers =
+        collect_forwarded_headers(req.headers(), peer_ip, tunnel_id, state.config.trust_proxy);
 
     let ws_upgrade = match WebSocketUpgrade::from_request(req, &state).await {
         Ok(ws) => ws,
@@ -1164,4 +1435,80 @@ async fn proxy_ws_to_tunnel(
         session.pending_ws.remove(&req_id);
         to_public.abort();
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn extract_client_ip_respects_trust_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 2.2.2.2"),
+        );
+        let peer = Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+
+        assert_eq!(extract_client_ip(&headers, peer, false), peer);
+        assert_eq!(
+            extract_client_ip(&headers, peer, true),
+            Some(IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2)))
+        );
+
+        // Multiple XFF headers: still uses the LAST value
+        headers.append("x-forwarded-for", HeaderValue::from_static("3.3.3.3"));
+        assert_eq!(
+            extract_client_ip(&headers, peer, true),
+            Some(IpAddr::V4(Ipv4Addr::new(3, 3, 3, 3)))
+        );
+
+        // Invalid last entry falls back to peer
+        headers.append("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(extract_client_ip(&headers, peer, true), peer);
+    }
+
+    #[test]
+    fn infer_public_base_respects_trust_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:8080"),
+        );
+        headers.insert("x-forwarded-host", HeaderValue::from_static("evil.example"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+
+        let mut cfg = Config::default();
+        assert_eq!(infer_public_base(&headers, &cfg), "http://127.0.0.1:8080");
+
+        cfg.trust_proxy = true;
+        assert_eq!(infer_public_base(&headers, &cfg), "https://evil.example");
+    }
+
+    #[test]
+    fn rate_limiter_bounds_tracked_ips() {
+        let limiter = IpRateLimiter::new(10);
+        let now = Instant::now();
+        for i in 0..MAX_TRACKED_RATE_LIMIT_IPS {
+            let ip = IpAddr::V4(Ipv4Addr::from((i as u32) + 1));
+            limiter.buckets.insert(
+                ip,
+                TokenBucket {
+                    tokens: 10.0,
+                    last_refill: now,
+                },
+            );
+        }
+        assert_eq!(limiter.buckets.len(), MAX_TRACKED_RATE_LIMIT_IPS);
+
+        // Untracked IP rejected while over cap without growing map
+        let untracked = IpAddr::V4(Ipv4Addr::new(10, 255, 255, 254));
+        assert!(!limiter.allow(untracked));
+        assert_eq!(limiter.buckets.len(), MAX_TRACKED_RATE_LIMIT_IPS);
+
+        // Already-tracked IP is still served normally
+        let tracked = IpAddr::V4(Ipv4Addr::from(1u32));
+        assert!(limiter.allow(tracked));
+    }
 }

@@ -12,7 +12,7 @@ use localhop_protocol::{
     WsOpened, is_hop_by_hop_header,
 };
 use std::{
-    convert::Infallible,
+    io,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -31,7 +31,7 @@ use crate::{
     },
 };
 
-type StreamingBody = StreamBody<ReceiverStream<Result<HyperFrame<Bytes>, Infallible>>>;
+type StreamingBody = StreamBody<ReceiverStream<Result<HyperFrame<Bytes>, io::Error>>>;
 
 pub struct LocalForwarder {
     host: String,
@@ -202,7 +202,7 @@ impl LocalForwarder {
     pub async fn forward_tunnel_request(
         &self,
         head: RequestHead,
-        req_body_rx: Option<mpsc::Receiver<Bytes>>,
+        req_body_rx: Option<mpsc::Receiver<Result<Bytes, io::Error>>>,
         outbound_tx: mpsc::Sender<Bytes>,
         hub: Option<Arc<InspectorHub>>,
     ) {
@@ -245,18 +245,26 @@ impl LocalForwarder {
             }
             Some(mut body_rx) => {
                 let (upstream_tx, upstream_rx) =
-                    mpsc::channel::<Result<HyperFrame<Bytes>, Infallible>>(32);
+                    mpsc::channel::<Result<HyperFrame<Bytes>, io::Error>>(32);
                 let task = tokio::spawn(async move {
                     let mut preview = Vec::new();
                     let mut total_bytes = 0usize;
-                    while let Some(chunk) = body_rx.recv().await {
-                        total_bytes += chunk.len();
-                        if capture && preview.len() < MAX_PREVIEW_BYTES {
-                            let take = (MAX_PREVIEW_BYTES - preview.len()).min(chunk.len());
-                            preview.extend_from_slice(&chunk[..take]);
-                        }
-                        if upstream_tx.send(Ok(HyperFrame::data(chunk))).await.is_err() {
-                            break;
+                    while let Some(item) = body_rx.recv().await {
+                        match item {
+                            Ok(chunk) => {
+                                total_bytes += chunk.len();
+                                if capture && preview.len() < MAX_PREVIEW_BYTES {
+                                    let take = (MAX_PREVIEW_BYTES - preview.len()).min(chunk.len());
+                                    preview.extend_from_slice(&chunk[..take]);
+                                }
+                                if upstream_tx.send(Ok(HyperFrame::data(chunk))).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = upstream_tx.send(Err(e)).await;
+                                break;
+                            }
                         }
                     }
                     (preview, total_bytes)
@@ -442,95 +450,116 @@ impl LocalForwarder {
                 let inline_eligible =
                     !is_sse && declared_len.is_some_and(|n| n <= INLINE_BODY_LIMIT as u64);
 
-                let (resp_preview, resp_bytes, saved_resp_headers) = if inline_eligible {
-                    // Single-frame fast path: collect small body and emit 1 ResponseInline frame
-                    let body_bytes = resp
-                        .into_body()
-                        .collect()
-                        .await
-                        .map(|c| c.to_bytes())
-                        .unwrap_or_default();
-                    let resp_bytes = body_bytes.len();
-                    let preview = if capture {
-                        body_bytes[..resp_bytes.min(MAX_PREVIEW_BYTES)].to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    let saved_hdrs = if capture {
-                        resp_headers.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    if let Ok(encoded) = Frame::ResponseInline(ResponseInline {
-                        req_id,
-                        status,
-                        headers: resp_headers,
-                        local_latency_us,
-                        body: body_bytes,
-                    })
-                    .encode()
-                    {
-                        let _ = outbound_tx.send(encoded).await;
-                    }
-                    (preview, resp_bytes, saved_hdrs)
-                } else {
-                    // Streaming path for large files, chunked responses, and SSE streams
-                    let saved_hdrs = if capture {
-                        resp_headers.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    if let Ok(bytes) = Frame::ResponseHead(ResponseHead {
-                        req_id,
-                        status,
-                        headers: resp_headers,
-                        local_latency_us,
-                    })
-                    .encode()
-                    {
-                        let _ = outbound_tx.send(bytes).await;
-                    }
-
-                    let mut preview = Vec::new();
-                    let mut total_bytes = 0usize;
-                    let body_stream = resp.body_mut();
-                    while let Some(frame_res) = body_stream.frame().await {
-                        match frame_res {
-                            Ok(frame) => {
-                                if let Ok(data) = frame.into_data()
-                                    && !data.is_empty()
+                let (effective_status, resp_preview, resp_bytes, saved_resp_headers, resp_error) =
+                    if inline_eligible {
+                        // Single-frame fast path: collect small body and emit 1 ResponseInline frame
+                        match resp.into_body().collect().await {
+                            Ok(collected) => {
+                                let body_bytes = collected.to_bytes();
+                                let resp_bytes = body_bytes.len();
+                                let preview = if capture {
+                                    body_bytes[..resp_bytes.min(MAX_PREVIEW_BYTES)].to_vec()
+                                } else {
+                                    Vec::new()
+                                };
+                                let saved_hdrs = if capture {
+                                    resp_headers.clone()
+                                } else {
+                                    Vec::new()
+                                };
+                                if let Ok(encoded) = Frame::ResponseInline(ResponseInline {
+                                    req_id,
+                                    status,
+                                    headers: resp_headers,
+                                    local_latency_us,
+                                    body: body_bytes,
+                                })
+                                .encode()
                                 {
-                                    total_bytes += data.len();
-                                    if capture && preview.len() < MAX_PREVIEW_BYTES {
-                                        let take =
-                                            (MAX_PREVIEW_BYTES - preview.len()).min(data.len());
-                                        preview.extend_from_slice(&data[..take]);
-                                    }
-                                    if let Ok(bytes) = (Frame::ResponseBody {
-                                        req_id,
-                                        chunk: data,
-                                    })
-                                    .encode()
-                                        && outbound_tx.send(bytes).await.is_err()
+                                    let _ = outbound_tx.send(encoded).await;
+                                }
+                                (status, preview, resp_bytes, saved_hdrs, None)
+                            }
+                            Err(err) => {
+                                let err_msg = format!("failed to read local response body: {err}");
+                                let _ =
+                                    send_inline_error(&outbound_tx, req_id, 502, &err_msg).await;
+                                let preview = err_msg.as_bytes().to_vec();
+                                let resp_bytes = preview.len();
+                                (502, preview, resp_bytes, Vec::new(), Some(err_msg))
+                            }
+                        }
+                    } else {
+                        // Streaming path for large files, chunked responses, and SSE streams
+                        let saved_hdrs = if capture {
+                            resp_headers.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        if let Ok(bytes) = Frame::ResponseHead(ResponseHead {
+                            req_id,
+                            status,
+                            headers: resp_headers,
+                            local_latency_us,
+                        })
+                        .encode()
+                        {
+                            let _ = outbound_tx.send(bytes).await;
+                        }
+
+                        let mut preview = Vec::new();
+                        let mut total_bytes = 0usize;
+                        let mut stream_err: Option<String> = None;
+                        let mut outbound_closed = false;
+                        let body_stream = resp.body_mut();
+                        while let Some(frame_res) = body_stream.frame().await {
+                            match frame_res {
+                                Ok(frame) => {
+                                    if let Ok(data) = frame.into_data()
+                                        && !data.is_empty()
                                     {
-                                        break;
+                                        total_bytes += data.len();
+                                        if capture && preview.len() < MAX_PREVIEW_BYTES {
+                                            let take =
+                                                (MAX_PREVIEW_BYTES - preview.len()).min(data.len());
+                                            preview.extend_from_slice(&data[..take]);
+                                        }
+                                        if let Ok(bytes) = (Frame::ResponseBody {
+                                            req_id,
+                                            chunk: data,
+                                        })
+                                        .encode()
+                                            && outbound_tx.send(bytes).await.is_err()
+                                        {
+                                            outbound_closed = true;
+                                            break;
+                                        }
                                     }
                                 }
+                                Err(err) => {
+                                    stream_err =
+                                        Some(format!("local response body aborted: {err}"));
+                                    break;
+                                }
                             }
-                            Err(_) => break,
                         }
-                    }
 
-                    if let Ok(end) = (Frame::ResponseEnd { req_id }).encode() {
-                        let _ = outbound_tx.send(end).await;
-                    }
-                    (preview, total_bytes, saved_hdrs)
-                };
+                        if !outbound_closed {
+                            if stream_err.is_some() {
+                                if let Ok(cancel) = (Frame::Cancel { req_id }).encode() {
+                                    let _ = outbound_tx.send(cancel).await;
+                                }
+                            } else if let Ok(end) = (Frame::ResponseEnd { req_id }).encode() {
+                                let _ = outbound_tx.send(end).await;
+                            }
+                        }
+                        (status, preview, total_bytes, saved_hdrs, stream_err)
+                    };
 
                 if !self.quiet {
                     let total_us = started.elapsed().as_micros() as u64;
                     print_access_line(
-                        status,
+                        effective_status,
                         &method,
                         &path_and_query,
                         local_latency_us,
@@ -577,12 +606,12 @@ impl LocalForwarder {
                         request_headers: req_headers,
                         request_body,
                         request_bytes: req_bytes,
-                        status,
+                        status: effective_status,
                         response_headers: saved_resp_headers,
                         response_body,
                         response_bytes: resp_bytes,
                         local_latency_us,
-                        error: None,
+                        error: resp_error,
                     })
                     .await;
                 }
@@ -1026,4 +1055,117 @@ fn print_access_line(
     println!(
         "  {color}{status:3}\x1b[0m  {method:<6} {path:<40} \x1b[90mlocal {local_ms:.2}ms · total {total_ms:.2}ms\x1b[0m{chaos_tag}"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chaos::ChaosConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_raw_http_server(raw_response: &'static [u8]) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(raw_response).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn inline_body_read_error_sends_502_and_records_inspector_error() {
+        // Content-Length says 100 bytes (inline-eligible), but server closes after 2 bytes.
+        let port = spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi").await;
+        let chaos = ChaosController::new(ChaosConfig::default());
+        let fwd = LocalForwarder::new("127.0.0.1".into(), port, false, true, vec![], chaos);
+        let hub = InspectorHub::new(fwd.target_display(), "ws://127.0.0.1:8080".into());
+        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(16);
+
+        fwd.forward_tunnel_request(
+            RequestHead {
+                req_id: 1,
+                method: "GET".into(),
+                path_and_query: "/truncated-inline".into(),
+                headers: vec![],
+                has_body: false,
+            },
+            None,
+            out_tx,
+            Some(hub.clone()),
+        )
+        .await;
+
+        let raw = out_rx.recv().await.expect("expected 502 ResponseInline");
+        match Frame::decode(raw).unwrap() {
+            Frame::ResponseInline(resp) => {
+                assert_eq!(resp.req_id, 1);
+                assert_eq!(resp.status, 502);
+            }
+            other => panic!("expected 502 ResponseInline, got {other:?}"),
+        }
+        assert!(out_rx.try_recv().is_err(), "expected no extra frames");
+
+        let snap = hub.records_snapshot_for_test().await;
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].status, 502);
+        assert!(snap[0].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn streamed_body_read_error_sends_cancel_not_response_end() {
+        // Chunked response closes without final 0\r\n\r\n chunk.
+        let port = spawn_raw_http_server(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        )
+        .await;
+        let chaos = ChaosController::new(ChaosConfig::default());
+        let fwd = LocalForwarder::new("127.0.0.1".into(), port, false, true, vec![], chaos);
+        let hub = InspectorHub::new(fwd.target_display(), "ws://127.0.0.1:8080".into());
+        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(16);
+
+        fwd.forward_tunnel_request(
+            RequestHead {
+                req_id: 2,
+                method: "GET".into(),
+                path_and_query: "/truncated-stream".into(),
+                headers: vec![],
+                has_body: false,
+            },
+            None,
+            out_tx,
+            Some(hub.clone()),
+        )
+        .await;
+
+        let mut frames = Vec::new();
+        while let Ok(raw) = out_rx.try_recv() {
+            frames.push(Frame::decode(raw).unwrap());
+        }
+
+        assert!(
+            matches!(frames.first(), Some(Frame::ResponseHead(h)) if h.req_id == 2 && h.status == 200),
+            "expected ResponseHead first, got {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| matches!(f, Frame::Cancel { req_id: 2 })),
+            "expected Frame::Cancel on truncated stream, got {frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f, Frame::ResponseEnd { .. })),
+            "must NOT send Frame::ResponseEnd on truncated stream, got {frames:?}"
+        );
+
+        let snap = hub.records_snapshot_for_test().await;
+        assert_eq!(snap.len(), 1);
+        assert!(snap[0].error.is_some());
+    }
 }

@@ -9,6 +9,8 @@ services:
         value: localhop_server=info
       - key: LOCALHOP_RATE_LIMIT_RPS
         value: "100"
+      - key: LOCALHOP_TRUST_PROXY
+        value: "true"
       # Optional: uncomment to lock your private relay behind a token
       # - key: LOCALHOP_AUTH_TOKEN
       #   generateValue: true

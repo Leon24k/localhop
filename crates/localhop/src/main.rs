@@ -9,10 +9,13 @@ use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use localhop_protocol::{Frame, Hello};
 use std::{
+    io,
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+const RELAY_READ_TIMEOUT: Duration = Duration::from_secs(20);
 use tokio::{sync::mpsc, task::AbortHandle};
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
@@ -422,7 +425,8 @@ async fn run_session(
     println!("  \x1b[90m────────────────────────────────────────────────────────\x1b[0m");
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(512);
-    let in_flight_http: Arc<DashMap<u64, mpsc::Sender<Bytes>>> = Arc::new(DashMap::new());
+    let in_flight_http: Arc<DashMap<u64, mpsc::Sender<Result<Bytes, io::Error>>>> =
+        Arc::new(DashMap::new());
     let in_flight_http_tasks: Arc<DashMap<u64, AbortHandle>> = Arc::new(DashMap::new());
     let in_flight_ws: Arc<DashMap<u64, mpsc::Sender<(bool, Bytes)>>> = Arc::new(DashMap::new());
 
@@ -449,7 +453,7 @@ async fn run_session(
     });
 
     let ping_tx = outbound_tx.clone();
-    let pinger = tokio::spawn(async move {
+    let mut pinger = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
@@ -462,7 +466,35 @@ async fn run_session(
         }
     });
 
-    while let Some(msg_res) = ws_rx.next().await {
+    let outcome = loop {
+        let next = tokio::select! {
+            res = tokio::time::timeout(RELAY_READ_TIMEOUT, ws_rx.next()) => res,
+            _ = &mut pinger => {
+                break SessionEnd::Transient {
+                    err: "relay connection lost (ping send failed)".to_string(),
+                    was_connected: true,
+                };
+            }
+        };
+
+        let msg_res = match next {
+            Ok(Some(msg_res)) => msg_res,
+            Ok(None) => {
+                break SessionEnd::Disconnected {
+                    was_connected: true,
+                };
+            }
+            Err(_) => {
+                break SessionEnd::Transient {
+                    err: format!(
+                        "relay connection timed out (no frame received in {}s)",
+                        RELAY_READ_TIMEOUT.as_secs()
+                    ),
+                    was_connected: true,
+                };
+            }
+        };
+
         match msg_res {
             Ok(Message::Binary(raw)) => match Frame::decode(raw) {
                 Ok(Frame::RequestInline(inline)) => {
@@ -480,7 +512,7 @@ async fn run_session(
                 Ok(Frame::RequestHead(head)) => {
                     let req_id = head.req_id;
                     let body_rx = if head.has_body {
-                        let (body_tx, body_rx) = mpsc::channel::<Bytes>(64);
+                        let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, io::Error>>(64);
                         in_flight_http.insert(req_id, body_tx);
                         Some(body_rx)
                     } else {
@@ -506,16 +538,21 @@ async fn run_session(
                 Ok(Frame::RequestBody { req_id, chunk }) => {
                     let tx = in_flight_http.get(&req_id).map(|e| e.value().clone());
                     if let Some(tx) = tx {
-                        let _ = tx.send(chunk).await;
+                        let _ = tx.send(Ok(chunk)).await;
                     }
                 }
                 Ok(Frame::RequestEnd { req_id }) => {
                     in_flight_http.remove(&req_id);
                 }
                 Ok(Frame::Cancel { req_id }) => {
-                    in_flight_http.remove(&req_id);
                     if let Some((_, abort_handle)) = in_flight_http_tasks.remove(&req_id) {
                         abort_handle.abort();
+                    }
+                    if let Some((_, tx)) = in_flight_http.remove(&req_id) {
+                        let _ = tx.try_send(Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "request cancelled by relay",
+                        )));
                     }
                 }
                 Ok(Frame::WsOpen(open)) => {
@@ -555,33 +592,43 @@ async fn run_session(
                     }
                 }
                 Ok(Frame::Error(e)) => {
-                    writer.abort();
-                    pinger.abort();
-                    return SessionEnd::Transient {
+                    break SessionEnd::Transient {
                         err: e.message,
                         was_connected: true,
                     };
                 }
                 _ => {}
             },
-            Ok(Message::Close(_)) => break,
+            Ok(Message::Close(_)) => {
+                break SessionEnd::Disconnected {
+                    was_connected: true,
+                };
+            }
             Err(e) => {
-                writer.abort();
-                pinger.abort();
-                return SessionEnd::Transient {
+                break SessionEnd::Transient {
                     err: e.to_string(),
                     was_connected: true,
                 };
             }
             _ => {}
         }
-    }
+    };
 
     writer.abort();
     pinger.abort();
-    SessionEnd::Disconnected {
-        was_connected: true,
+    for entry in in_flight_http_tasks.iter() {
+        entry.value().abort();
     }
+    in_flight_http_tasks.clear();
+    for entry in in_flight_http.iter() {
+        let _ = entry.value().try_send(Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "relay session closed",
+        )));
+    }
+    in_flight_http.clear();
+    in_flight_ws.clear();
+    outcome
 }
 
 fn normalize_ws_url(input: &str) -> String {

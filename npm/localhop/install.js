@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
@@ -8,6 +9,18 @@ const { execFileSync } = require("node:child_process");
 const pkg = require("./package.json");
 
 const REPO = "Leon24k/localhop";
+
+function parseExpectedSha256(sumsText, filename) {
+  for (const rawLine of sumsText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
+    if (match && match[2].trim() === filename) {
+      return match[1].toLowerCase();
+    }
+  }
+  return null;
+}
 
 function resolveTarget() {
   const { platform, arch } = process;
@@ -34,13 +47,39 @@ async function main() {
 
   const tag = `v${pkg.version}`;
   const asset = `localhop-${tag}-${target}.${ext}`;
-  const url = `https://github.com/${REPO}/releases/download/${tag}/${asset}`;
+  const baseUrl = `https://github.com/${REPO}/releases/download/${tag}`;
+  const url = `${baseUrl}/${asset}`;
+  const sumsUrl = `${baseUrl}/SHA256SUMS.txt`;
 
-  const res = await fetch(url, { redirect: "follow" });
+  const [res, sumsRes] = await Promise.all([
+    fetch(url, { redirect: "follow" }),
+    fetch(sumsUrl, { redirect: "follow" }),
+  ]);
+
   if (!res.ok) {
     throw new Error(
       `Failed to download ${url} (HTTP ${res.status}). ` +
         `Make sure GitHub Release ${tag} exists, or install via 'cargo install localhop'.`
+    );
+  }
+  if (!sumsRes.ok) {
+    throw new Error(
+      `Failed to download ${sumsUrl} (HTTP ${sumsRes.status}). ` +
+        `Cannot verify checksum for ${asset}.`
+    );
+  }
+
+  const sumsText = await sumsRes.text();
+  const expectedHash = parseExpectedSha256(sumsText, asset);
+  if (!expectedHash) {
+    throw new Error(`Checksum for ${asset} not found in SHA256SUMS.txt for release ${tag}.`);
+  }
+
+  const buf = Buffer.from(await res.arrayBuffer());
+  const actualHash = crypto.createHash("sha256").update(buf).digest("hex");
+  if (actualHash !== expectedHash) {
+    throw new Error(
+      `SHA-256 checksum mismatch for ${asset}: expected ${expectedHash}, got ${actualHash}.`
     );
   }
 
@@ -48,7 +87,6 @@ async function main() {
   const archivePath = path.join(tmpDir, asset);
 
   try {
-    const buf = Buffer.from(await res.arrayBuffer());
     fs.writeFileSync(archivePath, buf);
     fs.mkdirSync(vendorDir, { recursive: true });
 
