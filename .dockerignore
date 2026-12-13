@@ -1,0 +1,10 @@
+# The relay image is built from the workspace manifests and crates/ only.
+target
+.git
+.github
+docs
+assets
+npm
+scripts
+*.md
+.DS_Store
