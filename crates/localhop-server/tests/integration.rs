@@ -1990,3 +1990,94 @@ async fn request_that_races_with_tunnel_teardown_fails_fast() {
         }
     }
 }
+
+/// Sends the head of a public request over a plain socket, so a test can drop the
+/// connection at any moment.
+async fn open_public_request(relay: SocketAddr, request_head: String) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut socket = tokio::net::TcpStream::connect(relay).await.unwrap();
+    socket.write_all(request_head.as_bytes()).await.unwrap();
+    socket
+}
+
+#[tokio::test]
+async fn public_client_that_leaves_before_the_response_cancels_the_request() {
+    let (relay, _state) = spawn_relay(Config::default()).await;
+    let (mut ws_tx, mut ws_rx, _) =
+        connect_raw_agent(relay, "gone-early", Some(PROTOCOL_VERSION)).await;
+
+    let public = open_public_request(
+        relay,
+        format!("GET /t/gone-early/slow HTTP/1.1\r\nHost: {relay}\r\n\r\n"),
+    )
+    .await;
+    let req_id = loop {
+        if let Frame::RequestHead(head) = next_frame(&mut ws_rx).await {
+            break head.req_id;
+        }
+    };
+
+    // The public client gives up while the local app is still working.
+    drop(public);
+    let cancelled = async {
+        loop {
+            if let Frame::Cancel { req_id: id } = next_frame(&mut ws_rx).await {
+                return id;
+            }
+        }
+    };
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), cancelled)
+        .await
+        .expect("the client was never told that nobody waits for this response");
+    assert_eq!(cancelled, req_id);
+
+    // A response that was already on its way is dropped without harm, and the
+    // tunnel keeps serving other requests.
+    send_frame(
+        &mut ws_tx,
+        Frame::ResponseHead(ResponseHead {
+            req_id,
+            status: 200,
+            headers: vec![],
+            local_latency_us: 1,
+        }),
+    )
+    .await;
+    send_frame(
+        &mut ws_tx,
+        Frame::ResponseBody {
+            req_id,
+            chunk: Bytes::from_static(b"too late"),
+        },
+    )
+    .await;
+
+    let healthy = tokio::spawn(async move {
+        let req = Request::builder()
+            .uri(format!("http://{relay}/t/gone-early/ping"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        http_client().request(req).await.unwrap().status()
+    });
+    let next_id = loop {
+        if let Frame::RequestHead(head) = next_frame(&mut ws_rx).await {
+            break head.req_id;
+        }
+    };
+    send_frame(
+        &mut ws_tx,
+        Frame::ResponseInline(ResponseInline {
+            req_id: next_id,
+            status: 200,
+            headers: vec![],
+            local_latency_us: 1,
+            body: Bytes::from_static(b"pong"),
+        }),
+    )
+    .await;
+    let status = tokio::time::timeout(Duration::from_secs(10), healthy)
+        .await
+        .expect("tunnel stopped serving requests after a client left early")
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+}

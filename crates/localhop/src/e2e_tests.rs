@@ -30,7 +30,10 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{sync::Notify, task::JoinHandle};
@@ -69,61 +72,103 @@ fn assert_patterned(body: &[u8], expected_len: usize) {
     }
 }
 
+/// What a test can steer and see inside the local app.
+#[derive(Default)]
+struct LocalApp {
+    /// Lets `/slow-sink` and `/gated-big` go on.
+    release: Notify,
+    /// True while a `/gated-big` request waits for `release`.
+    gated_waiting: AtomicBool,
+    /// True once the local app is done with a `/gated-big` request, whether it
+    /// sent the whole body or the request was dropped.
+    gated_done: AtomicBool,
+}
+
+/// Records the end of a `/gated-big` request, however it ends.
+struct GatedRequest(Arc<LocalApp>);
+
+impl Drop for GatedRequest {
+    fn drop(&mut self) {
+        self.0.gated_done.store(true, Ordering::SeqCst);
+    }
+}
+
 /// The local app that the tunnel exposes.
-async fn spawn_local_app(release_sink: Arc<Notify>) -> SocketAddr {
-    let app = Router::new()
-        .route("/hello", get(|| async { "world" }))
-        .route(
-            "/big",
-            get(|Query(q): Query<HashMap<String, usize>>| async move {
-                let chunks = q.get("mib").copied().unwrap_or(1) * MIB / CHUNK;
-                Body::from_stream(futures_util::stream::iter((0..chunks).map(|index| {
-                    Ok::<_, Infallible>(Bytes::from(vec![fill_byte(index); CHUNK]))
-                })))
-            }),
-        )
-        .route("/mirror", post(|body: Bytes| async move { body }))
-        // Answers at once and never reads the upload.
-        .route("/early", post(|| async { "early" }))
-        .route(
-            "/slow-sink",
-            post(
-                |State(release): State<Arc<Notify>>, body: Body| async move {
-                    // Leave the upload unread until the test says so.
-                    release.notified().await;
-                    let len = body.collect().await.map(|b| b.to_bytes().len());
-                    format!("len={}", len.unwrap_or(0))
-                },
-            ),
-        )
-        .route(
-            "/ws",
-            get(
-                |Query(q): Query<HashMap<String, usize>>, ws: WebSocketUpgrade| async move {
-                    let flood_chunks = q.get("flood_mib").copied().unwrap_or(0) * MIB / CHUNK;
-                    ws.on_upgrade(move |mut socket| async move {
-                        // Push the whole flood without waiting for the peer to read.
-                        for index in 0..flood_chunks {
-                            let msg = AxumWsMsg::Binary(vec![fill_byte(index); CHUNK].into());
-                            if socket.send(msg).await.is_err() {
-                                return;
-                            }
-                        }
-                        // Then echo text back.
-                        while let Some(Ok(msg)) = socket.next().await {
-                            if let AxumWsMsg::Text(text) = msg {
-                                let reply = AxumWsMsg::Text(format!("echo:{text}").into());
-                                if socket.send(reply).await.is_err() {
+async fn spawn_local_app(local: Arc<LocalApp>) -> SocketAddr {
+    let app =
+        Router::new()
+            .route("/hello", get(|| async { "world" }))
+            .route(
+                "/big",
+                get(|Query(q): Query<HashMap<String, usize>>| async move {
+                    let chunks = q.get("mib").copied().unwrap_or(1) * MIB / CHUNK;
+                    Body::from_stream(futures_util::stream::iter((0..chunks).map(|index| {
+                        Ok::<_, Infallible>(Bytes::from(vec![fill_byte(index); CHUNK]))
+                    })))
+                }),
+            )
+            .route(
+                "/gated-big",
+                get(
+                    |State(local): State<Arc<LocalApp>>,
+                     Query(q): Query<HashMap<String, usize>>| async move {
+                        let request = GatedRequest(local.clone());
+                        // Answer only when the test says so.
+                        local.gated_waiting.store(true, Ordering::SeqCst);
+                        local.release.notified().await;
+                        let chunks = q.get("mib").copied().unwrap_or(1) * MIB / CHUNK;
+                        Body::from_stream(futures_util::stream::iter((0..chunks).map(
+                            move |index| {
+                                // The stream owns the request marker until it is dropped.
+                                let _ = &request;
+                                Ok::<_, Infallible>(Bytes::from(vec![fill_byte(index); CHUNK]))
+                            },
+                        )))
+                    },
+                ),
+            )
+            .route("/mirror", post(|body: Bytes| async move { body }))
+            // Answers at once and never reads the upload.
+            .route("/early", post(|| async { "early" }))
+            .route(
+                "/slow-sink",
+                post(
+                    |State(local): State<Arc<LocalApp>>, body: Body| async move {
+                        // Leave the upload unread until the test says so.
+                        local.release.notified().await;
+                        let len = body.collect().await.map(|b| b.to_bytes().len());
+                        format!("len={}", len.unwrap_or(0))
+                    },
+                ),
+            )
+            .route(
+                "/ws",
+                get(
+                    |Query(q): Query<HashMap<String, usize>>, ws: WebSocketUpgrade| async move {
+                        let flood_chunks = q.get("flood_mib").copied().unwrap_or(0) * MIB / CHUNK;
+                        ws.on_upgrade(move |mut socket| async move {
+                            // Push the whole flood without waiting for the peer to read.
+                            for index in 0..flood_chunks {
+                                let msg = AxumWsMsg::Binary(vec![fill_byte(index); CHUNK].into());
+                                if socket.send(msg).await.is_err() {
                                     return;
                                 }
                             }
-                        }
-                    })
-                },
-            ),
-        )
-        .layer(axum::extract::DefaultBodyLimit::disable())
-        .with_state(release_sink);
+                            // Then echo text back.
+                            while let Some(Ok(msg)) = socket.next().await {
+                                if let AxumWsMsg::Text(text) = msg {
+                                    let reply = AxumWsMsg::Text(format!("echo:{text}").into());
+                                    if socket.send(reply).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        })
+                    },
+                ),
+            )
+            .layer(axum::extract::DefaultBodyLimit::disable())
+            .with_state(local);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -136,7 +181,10 @@ async fn spawn_local_app(release_sink: Arc<Notify>) -> SocketAddr {
 struct Tunnel {
     /// Public base URL of the tunnel, without a trailing slash.
     base: String,
-    release_sink: Arc<Notify>,
+    /// Address of the relay, for tests that talk to it over a plain socket.
+    relay: SocketAddr,
+    id: String,
+    local: Arc<LocalApp>,
     relay_state: Arc<localhop_server::AppState>,
     /// The CLI's TCP connections to the relay, so a test can cut them.
     relay_links: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -196,8 +244,8 @@ async fn start_tunnel_with(id: &str, chaos: ChaosConfig, hub: Option<Arc<Inspect
         .unwrap();
     });
 
-    let release_sink = Arc::new(Notify::new());
-    let local_app = spawn_local_app(release_sink.clone()).await;
+    let local = Arc::new(LocalApp::default());
+    let local_app = spawn_local_app(local.clone()).await;
     let forwarder = LocalForwarder::new(
         "127.0.0.1".into(),
         local_app.port(),
@@ -226,7 +274,9 @@ async fn start_tunnel_with(id: &str, chaos: ChaosConfig, hub: Option<Arc<Inspect
 
     Tunnel {
         base: format!("http://{relay}/t/{id}"),
-        release_sink,
+        relay,
+        id: id.to_string(),
+        local,
         relay_state,
         relay_links,
         cli,
@@ -314,7 +364,7 @@ async fn slow_local_app_does_not_stall_other_requests() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_tunnel_responsive(&tunnel, "behind an upload that the local app does not read").await;
 
-    tunnel.release_sink.notify_one();
+    tunnel.local.release.notify_one();
     let (status, body) = tokio::time::timeout(Duration::from_secs(60), upload)
         .await
         .expect("paused upload did not resume")
@@ -529,4 +579,52 @@ async fn response_before_the_end_of_an_upload_still_finishes_the_request() {
         .await
         .expect("the CLI never finished a request that was answered before its upload ended");
     assert_tunnel_responsive(&tunnel, "after an early response").await;
+}
+
+/// Waits until `flag` is set, or fails with `why`.
+async fn wait_for_flag(flag: &AtomicBool, within: Duration, why: &str) {
+    let set = async {
+        while !flag.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(within, set)
+        .await
+        .unwrap_or_else(|_| panic!("{why}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_that_leaves_before_the_response_frees_the_local_app() {
+    use tokio::io::AsyncWriteExt;
+    let tunnel = start_tunnel("e2e-gone-early").await;
+
+    // A public client asks for a large download that the local app is slow to start.
+    let mut public = tokio::net::TcpStream::connect(tunnel.relay).await.unwrap();
+    let request = format!(
+        "GET /t/{}/gated-big?mib=8 HTTP/1.1\r\nHost: {}\r\n\r\n",
+        tunnel.id, tunnel.relay
+    );
+    public.write_all(request.as_bytes()).await.unwrap();
+    wait_for_flag(
+        &tunnel.local.gated_waiting,
+        Duration::from_secs(10),
+        "the request never reached the local app",
+    )
+    .await;
+
+    // The client gives up before the response starts. Only then is the local app
+    // ready to answer, with a body much larger than one stream window.
+    drop(public);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tunnel.local.release.notify_one();
+
+    // Nobody reads that response. The request must end anyway, and not sit in the
+    // CLI with a full window and a connection to the local app that stays open.
+    wait_for_flag(
+        &tunnel.local.gated_done,
+        Duration::from_secs(10),
+        "the local app was left with a response that nobody reads",
+    )
+    .await;
+    assert_tunnel_responsive(&tunnel, "after a client left before its response").await;
 }

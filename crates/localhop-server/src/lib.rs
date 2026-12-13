@@ -361,6 +361,42 @@ impl Drop for CancelOnDropStream {
     }
 }
 
+/// Cleans up a request whose handler ends before the response arrives.
+///
+/// The HTTP server drops the handler when the public client disconnects, and no
+/// code after the current `await` runs in that case. Without this guard the tunnel
+/// client is never told: the local app keeps working for a reader that is gone, and
+/// a streamed response then waits for stream credit that nobody will send.
+struct PendingRequestGuard {
+    session: Arc<TunnelSession>,
+    req_id: u64,
+    /// True once the request is on its way to the tunnel client, which must then
+    /// be told to stop.
+    sent: bool,
+    armed: bool,
+}
+
+impl PendingRequestGuard {
+    /// The response arrived: the request is no longer pending.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.session.abandon(self.req_id);
+        if self.sent {
+            self.session.send_control(Frame::Cancel {
+                req_id: self.req_id,
+            });
+        }
+    }
+}
+
 pub struct AppState {
     pub config: Config,
     tunnels: DashMap<String, Arc<TunnelSession>>,
@@ -750,7 +786,10 @@ async fn handle_tunnel_socket(
                             .pending_http
                             .insert(req_id, PendingHttp::Streaming(body_tx));
                         if tx.send(IncomingResponse::Streamed(head, body_rx)).is_err() {
-                            session.pending_http.remove(&req_id);
+                            // The handler is gone, so nobody will read this body or
+                            // return credit for it. Stop the client now.
+                            session.abandon(req_id);
+                            session.send_control(Frame::Cancel { req_id });
                         }
                     }
                 }
@@ -1333,8 +1372,15 @@ async fn proxy_to_tunnel(
     session
         .pending_http
         .insert(req_id, PendingHttp::AwaitingHead(resp_tx));
+    // From here on, every way out of this function that is not a response from the
+    // tunnel (an error, the timeout, the public client going away) forgets the request.
+    let mut pending = PendingRequestGuard {
+        session: session.clone(),
+        req_id,
+        sent: false,
+        armed: true,
+    };
     if session.is_closed() {
-        session.pending_http.remove(&req_id);
         return (StatusCode::BAD_GATEWAY, "tunnel disconnected").into_response();
     }
 
@@ -1356,7 +1402,6 @@ async fn proxy_to_tunnel(
             has_body: false,
         })
         .encode() else {
-            session.pending_http.remove(&req_id);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to encode request",
@@ -1364,20 +1409,18 @@ async fn proxy_to_tunnel(
                 .into_response();
         };
         if session.outbound_tx.send(encoded).await.is_err() {
-            session.pending_http.remove(&req_id);
             return (StatusCode::BAD_GATEWAY, "tunnel disconnected").into_response();
         }
+        pending.sent = true;
     } else if inline_eligible {
         // Fast path 2: small request body (<= 16 KiB, e.g. JSON webhooks) -> 1 single binary frame
         let collected = match body.collect().await {
             Ok(c) => c.to_bytes(),
             Err(_) => {
-                session.pending_http.remove(&req_id);
                 return (StatusCode::BAD_REQUEST, "failed to read request body").into_response();
             }
         };
         if collected.len() as u64 > state.config.max_body_bytes {
-            session.pending_http.remove(&req_id);
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!(
@@ -1395,7 +1438,6 @@ async fn proxy_to_tunnel(
             body: collected,
         })
         .encode() else {
-            session.pending_http.remove(&req_id);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to encode request",
@@ -1403,9 +1445,9 @@ async fn proxy_to_tunnel(
                 .into_response();
         };
         if session.outbound_tx.send(encoded).await.is_err() {
-            session.pending_http.remove(&req_id);
             return (StatusCode::BAD_GATEWAY, "tunnel disconnected").into_response();
         }
+        pending.sent = true;
     } else {
         // Streaming path for large/chunked uploads
         let Ok(encoded_head) = Frame::RequestHead(RequestHead {
@@ -1416,26 +1458,27 @@ async fn proxy_to_tunnel(
             has_body: true,
         })
         .encode() else {
-            session.pending_http.remove(&req_id);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to encode request",
             )
                 .into_response();
         };
-        if session.outbound_tx.send(encoded_head).await.is_err() {
-            session.pending_http.remove(&req_id);
-            return (StatusCode::BAD_GATEWAY, "tunnel disconnected").into_response();
-        }
-
-        let (err_tx, err_rx) = oneshot::channel();
-        upload_err_rx = Some(err_rx);
-
+        // The window must exist before the client can answer the request head. A
+        // response that came first would find nothing to close, and the upload
+        // would then wait for credit from a client that has stopped reading.
         let window = session.flow_control.then(|| {
             let window = SendWindow::new();
             session.send_windows.insert(req_id, window.clone());
             window
         });
+        if session.outbound_tx.send(encoded_head).await.is_err() {
+            return (StatusCode::BAD_GATEWAY, "tunnel disconnected").into_response();
+        }
+        pending.sent = true;
+
+        let (err_tx, err_rx) = oneshot::channel();
+        upload_err_rx = Some(err_rx);
         let upload_session = session.clone();
         let max_body = state.config.max_body_bytes;
         tokio::spawn(async move {
@@ -1463,11 +1506,9 @@ async fn proxy_to_tunnel(
     let incoming = match tokio::time::timeout(timeout, wait_resp).await {
         Ok(Ok(Ok(resp))) => resp,
         Ok(Ok(Err(_))) => {
-            session.abandon(req_id);
             return (StatusCode::BAD_GATEWAY, "tunnel closed before response").into_response();
         }
         Ok(Err(UploadError::PayloadTooLarge)) => {
-            session.abandon(req_id);
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!(
@@ -1478,7 +1519,6 @@ async fn proxy_to_tunnel(
                 .into_response();
         }
         Ok(Err(UploadError::ReadError)) => {
-            session.abandon(req_id);
             return (
                 StatusCode::BAD_REQUEST,
                 "localhop: failed to read request body",
@@ -1486,11 +1526,11 @@ async fn proxy_to_tunnel(
                 .into_response();
         }
         Err(_) => {
-            session.abandon(req_id);
-            session.send_control(Frame::Cancel { req_id });
             return (StatusCode::GATEWAY_TIMEOUT, "localhop: upstream timed out").into_response();
         }
     };
+    // A streamed body has its own guard from here on (`CancelOnDropStream`).
+    pending.disarm();
 
     let total_us = started.elapsed().as_micros() as u64;
 
