@@ -13,7 +13,8 @@
 //!   the credit with a `WindowUpdate` frame.
 //!
 //! A sender that respects the window never has more than [`STREAM_WINDOW`] bytes
-//! queued on the other side, so memory per stream stays bounded.
+//! queued on the other side, so memory per stream stays bounded. Small and empty
+//! frames are charged [`MIN_FRAME_COST`], which bounds the number of queued frames too.
 
 use bytes::Bytes;
 use std::{
@@ -41,6 +42,14 @@ const CREDIT_BATCH: u32 = STREAM_WINDOW / 2;
 /// never comes.
 pub const MAX_FRAME_COST: u32 = STREAM_WINDOW - CREDIT_BATCH;
 
+/// Least credit a single frame can cost, however small it is.
+///
+/// Every queued frame takes memory beyond its payload. If an empty frame were free,
+/// a peer could queue any number of them without ever using up its window. With a
+/// floor on the cost, one stream never holds more than
+/// `STREAM_WINDOW / MIN_FRAME_COST` frames.
+pub const MIN_FRAME_COST: u32 = 256;
+
 /// Largest HTTP body chunk a sender puts in one frame. Bigger chunks are split with
 /// [`split_body`] first, so HTTP bodies are always charged their exact size.
 pub const MAX_BODY_CHUNK: usize = 256 * 1024;
@@ -64,8 +73,11 @@ pub fn split_body(mut data: Bytes) -> impl Iterator<Item = Bytes> {
 /// A WebSocket message cannot be split, so one frame can be larger than the whole
 /// window. Its cost is capped at [`MAX_FRAME_COST`]: such a frame can always be sent
 /// once the receiver has caught up, and at most two of them are ever queued.
+///
+/// A small or empty frame costs [`MIN_FRAME_COST`], so the number of queued frames
+/// is bounded as well as their bytes.
 pub fn frame_cost(len: usize) -> u32 {
-    len.min(MAX_FRAME_COST as usize) as u32
+    len.clamp(MIN_FRAME_COST as usize, MAX_FRAME_COST as usize) as u32
 }
 
 /// The stream was closed while the sender waited for credit.
@@ -280,8 +292,9 @@ mod tests {
     }
 
     #[test]
-    fn frame_cost_is_capped_below_the_window() {
-        assert_eq!(frame_cost(0), 0);
+    fn frame_cost_has_a_floor_and_a_cap() {
+        assert_eq!(frame_cost(0), MIN_FRAME_COST);
+        assert_eq!(frame_cost(1), MIN_FRAME_COST);
         assert_eq!(frame_cost(4096), 4096);
         assert_eq!(frame_cost(MAX_BODY_CHUNK), MAX_BODY_CHUNK as u32);
         assert_eq!(frame_cost(WINDOW * 3), MAX_FRAME_COST);
@@ -422,6 +435,43 @@ mod tests {
 
         // Room again, so the next frame is inside the window.
         assert_eq!(tx.push(vec![0; chunk], chunk), Ok(Push::Queued));
+    }
+
+    /// Empty frames must use up the window like any other frame. Otherwise a peer
+    /// could queue them without limit and never be stopped.
+    #[tokio::test]
+    async fn empty_frames_use_credit_and_cannot_flood_the_queue() {
+        let most_frames = (STREAM_WINDOW / MIN_FRAME_COST) as usize;
+
+        // Send side: the window runs out after a bounded number of empty frames.
+        let window = SendWindow::new();
+        for _ in 0..most_frames {
+            window.reserve(0).await.unwrap();
+        }
+        assert_eq!(window.available(), 0);
+        let waiter = {
+            let window = window.clone();
+            tokio::spawn(async move { window.reserve(0).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished(), "an empty frame must wait for credit");
+        window.close();
+        assert_eq!(waiter.await.unwrap(), Err(WindowClosed));
+
+        // Receive side: a peer that ignores the window is reported as an overrun.
+        let (tx, mut rx) = stream_channel::<()>();
+        for _ in 0..most_frames {
+            assert_eq!(tx.push((), 0), Ok(Push::Queued));
+        }
+        assert_eq!(tx.push((), 0), Ok(Push::Overrun));
+
+        // And the credit comes back as the consumer reads, like for any frame.
+        let mut returned = 0;
+        while returned < STREAM_WINDOW / 2 {
+            rx.recv().await.unwrap();
+            returned += rx.take_credit().unwrap_or(0);
+        }
+        assert_eq!(returned, STREAM_WINDOW / 2);
     }
 
     #[tokio::test]

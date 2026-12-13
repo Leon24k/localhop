@@ -959,6 +959,7 @@ localhop 3000</code></pre>
           <li>The receiver returns credit with a <code>WindowUpdate</code> frame after the final consumer reads the data. The final consumer is the public client for data from the local application, and the local application for data from the public client.</li>
           <li>The sender splits HTTP body data into frames of <code>256 KiB</code> or less.</li>
           <li>A WebSocket message cannot be split. A message larger than <code>512 KiB</code> uses <code>512 KiB</code> of credit.</li>
+          <li>A frame smaller than <code>256</code> bytes uses <code>256</code> bytes of credit. This also applies to an empty frame. Thus the number of frames in a queue has a limit.</li>
           <li>If a CLI sends more data than its credit, the relay cancels that HTTP stream or closes that WebSocket. The other streams continue.</li>
         </ul>
         <div class="callout callout-note">
