@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -32,3 +35,82 @@ jobs:
 
       - name: Verify release build
         run: cargo build --release --workspace --bins
+
+  test-os:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit, integration & end-to-end tests
+        run: cargo test --workspace
+
+  installers:
+    name: Installers (shell script & npm wrapper)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Lint shell scripts
+        run: |
+          shellcheck --severity=warning scripts/*.sh
+          sh -n scripts/install.sh
+
+      - name: Check npm wrapper syntax
+        run: |
+          node --check npm/localhop/install.js
+          node --check npm/localhop/bin/localhop.js
+
+      - name: Find the latest release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)" >> "$GITHUB_OUTPUT"
+
+      - name: Shell installer downloads, verifies and installs the release
+        env:
+          LOCALHOP_VERSION: ${{ steps.release.outputs.tag }}
+          LOCALHOP_INSTALL_DIR: ${{ runner.temp }}/localhop-bin
+        run: |
+          sh scripts/install.sh
+          "$LOCALHOP_INSTALL_DIR/localhop" --version
+
+      - name: npm wrapper downloads, verifies and runs the release
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          cp -R npm/localhop "$RUNNER_TEMP/npm-wrapper"
+          cd "$RUNNER_TEMP/npm-wrapper"
+          npm pkg set version="${TAG#v}"
+          node install.js
+          node bin/localhop.js --version
+
+  docker:
+    name: Relay Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the relay image
+        run: docker build -t localhop-relay .
+
+      - name: Relay starts and answers the health check
+        run: |
+          docker run -d --name relay -p 18080:8080 localhop-relay
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/_localhop/health | grep -q '"status":"ok"'; then
+              echo "relay is healthy"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs relay
+          exit 1
