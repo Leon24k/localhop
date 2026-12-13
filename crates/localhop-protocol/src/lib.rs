@@ -348,9 +348,13 @@ impl<'a> Cursor<'a> {
         Ok(u64::from_be_bytes(arr))
     }
 
+    fn remaining(&self) -> usize {
+        self.slice.len() - self.pos
+    }
+
     fn read_str_u16(&mut self) -> Result<String, CodecError> {
         let len = usize::from(self.read_u16()?);
-        if self.pos + len > self.slice.len() {
+        if len > self.remaining() {
             return Err(CodecError::TruncatedFrame);
         }
         let s = std::str::from_utf8(&self.slice[self.pos..self.pos + len])
@@ -361,6 +365,11 @@ impl<'a> Cursor<'a> {
 
     fn read_headers(&mut self) -> Result<Vec<(String, String)>, CodecError> {
         let count = usize::from(self.read_u16()?);
+        // Every header needs at least two u16 length prefixes, so a peer cannot make
+        // us reserve more entries than the bytes it actually sent can hold.
+        if count > self.remaining() / 4 {
+            return Err(CodecError::TruncatedFrame);
+        }
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             let k = self.read_str_u16()?;
@@ -436,7 +445,7 @@ fn decode_request_inline(payload: Bytes) -> Result<RequestInline, CodecError> {
         let path_and_query = c.read_str_u16()?;
         let headers = c.read_headers()?;
         let body_len = c.read_u32()? as usize;
-        if c.pos + body_len > payload.len() {
+        if body_len > c.remaining() {
             return Err(CodecError::TruncatedFrame);
         }
         (req_id, method, path_and_query, headers, c.pos, body_len)
@@ -498,7 +507,7 @@ fn decode_response_inline(payload: Bytes) -> Result<ResponseInline, CodecError> 
         let local_latency_us = c.read_u64()?;
         let headers = c.read_headers()?;
         let body_len = c.read_u32()? as usize;
-        if c.pos + body_len > payload.len() {
+        if body_len > c.remaining() {
             return Err(CodecError::TruncatedFrame);
         }
         (req_id, status, local_latency_us, headers, c.pos, body_len)
@@ -809,6 +818,178 @@ mod tests {
                 0,
                 1
             ])),
+            Err(CodecError::TruncatedFrame)
+        ));
+    }
+
+    fn sample_frames() -> Vec<Frame> {
+        let headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("x-empty".to_string(), String::new()),
+        ];
+        vec![
+            Frame::Hello(Hello {
+                requested_id: Some("my-app".into()),
+                token: Some("t0ken".into()),
+                basic_auth: None,
+            }),
+            Frame::Welcome(Welcome {
+                tunnel_id: "my-app".into(),
+                public_url: "https://hop.example.com/t/my-app".into(),
+            }),
+            Frame::Error(ProtocolErrorMsg {
+                message: "nope".into(),
+            }),
+            Frame::RequestHead(RequestHead {
+                req_id: 1,
+                method: "GET".into(),
+                path_and_query: "/a?b=c".into(),
+                headers: headers.clone(),
+                has_body: true,
+            }),
+            Frame::RequestInline(RequestInline {
+                req_id: 2,
+                method: "POST".into(),
+                path_and_query: "/hooks".into(),
+                headers: headers.clone(),
+                body: Bytes::from_static(b"{\"ok\":true}"),
+            }),
+            Frame::RequestBody {
+                req_id: 3,
+                chunk: Bytes::from_static(b"chunk"),
+            },
+            Frame::RequestEnd { req_id: 3 },
+            Frame::ResponseHead(ResponseHead {
+                req_id: 4,
+                status: 206,
+                headers: headers.clone(),
+                local_latency_us: 1234,
+            }),
+            Frame::ResponseInline(ResponseInline {
+                req_id: 5,
+                status: 200,
+                headers: headers.clone(),
+                local_latency_us: 99,
+                body: Bytes::from_static(b"hello"),
+            }),
+            Frame::ResponseBody {
+                req_id: 6,
+                chunk: Bytes::from_static(b"chunk"),
+            },
+            Frame::ResponseEnd { req_id: 6 },
+            Frame::Ping { ts_us: 7 },
+            Frame::Pong { ts_us: 7 },
+            Frame::WsOpen(WsOpen {
+                req_id: 8,
+                path_and_query: "/ws".into(),
+                headers,
+            }),
+            Frame::WsOpened(WsOpened {
+                req_id: 8,
+                accepted: false,
+                error: Some("refused".into()),
+            }),
+            Frame::WsMessage {
+                req_id: 8,
+                is_binary: false,
+                payload: Bytes::from_static(b"hi"),
+            },
+            Frame::WsClose { req_id: 8 },
+            Frame::Cancel { req_id: 9 },
+        ]
+    }
+
+    /// Small deterministic PRNG so the fuzz-style tests need no extra dependency
+    /// and fail the same way on every machine.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    #[test]
+    fn every_frame_roundtrips_to_identical_bytes() {
+        for frame in sample_frames() {
+            let encoded = frame.encode().unwrap();
+            let decoded = Frame::decode(encoded.clone())
+                .unwrap_or_else(|e| panic!("decode failed for {frame:?}: {e}"));
+            assert_eq!(
+                decoded.encode().unwrap(),
+                encoded,
+                "re-encoding changed the bytes of {frame:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_never_panics_on_truncated_frames() {
+        for frame in sample_frames() {
+            let encoded = frame.encode().unwrap();
+            for len in 0..encoded.len() {
+                // Any result is fine, a panic or an out-of-bounds slice is not.
+                let _ = Frame::decode(encoded.slice(..len));
+            }
+        }
+    }
+
+    #[test]
+    fn decode_never_panics_on_corrupted_or_random_frames() {
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let samples: Vec<Bytes> = sample_frames()
+            .iter()
+            .map(|f| f.encode().unwrap())
+            .collect();
+
+        for _ in 0..20_000 {
+            // Mutate a valid frame: overwrite 1..=4 random bytes.
+            let base = &samples[(rng.next() as usize) % samples.len()];
+            let mut bytes = base.to_vec();
+            for _ in 0..=(rng.next() % 4) {
+                let idx = (rng.next() as usize) % bytes.len();
+                bytes[idx] = rng.next() as u8;
+            }
+            let _ = Frame::decode(Bytes::from(bytes));
+
+            // Fully random payload behind every known tag (and a few unknown ones).
+            let len = (rng.next() % 96) as usize;
+            let mut random = Vec::with_capacity(len + 1);
+            random.push((rng.next() % 0x16) as u8);
+            random.extend((0..len).map(|_| rng.next() as u8));
+            let _ = Frame::decode(Bytes::from(random));
+        }
+    }
+
+    #[test]
+    fn lengths_beyond_the_frame_are_rejected() {
+        // RequestHead that claims 65535 headers but carries none.
+        let mut raw = vec![tag::REQUEST_HEAD];
+        raw.extend_from_slice(&1u64.to_be_bytes());
+        raw.push(0);
+        raw.extend_from_slice(&3u16.to_be_bytes());
+        raw.extend_from_slice(b"GET");
+        raw.extend_from_slice(&1u16.to_be_bytes());
+        raw.extend_from_slice(b"/");
+        raw.extend_from_slice(&u16::MAX.to_be_bytes());
+        assert!(matches!(
+            Frame::decode(Bytes::from(raw)),
+            Err(CodecError::TruncatedFrame)
+        ));
+
+        // Inline body length far beyond the bytes that follow.
+        let mut raw = vec![tag::RESPONSE_INLINE];
+        raw.extend_from_slice(&1u64.to_be_bytes());
+        raw.extend_from_slice(&200u16.to_be_bytes());
+        raw.extend_from_slice(&0u64.to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&u32::MAX.to_be_bytes());
+        raw.extend_from_slice(b"short");
+        assert!(matches!(
+            Frame::decode(Bytes::from(raw)),
             Err(CodecError::TruncatedFrame)
         ));
     }
