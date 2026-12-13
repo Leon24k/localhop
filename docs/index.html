@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>localhop | Zero-GC Rust Localhost Tunnel &amp; Live HTTP Inspector</title>
-  <meta name="description" content="Expose localhost in milliseconds with a 3.5 MB Rust binary. Multiplexed zero-copy tunneling, WebSocket passthrough, and a built-in live HTTP and webhook replay inspector." />
+  <meta name="description" content="Expose localhost in milliseconds with a 4 MB Rust binary. Multiplexed zero-copy tunneling, WebSocket passthrough, and a built-in live HTTP and webhook replay inspector." />
   <meta property="og:title" content="localhop | Zero-GC Rust Localhost Tunnel &amp; Live HTTP Inspector" />
   <meta property="og:description" content="Sub-millisecond Rust localhost tunnel with built-in live HTTP and webhook inspector, WebSocket passthrough, and free self-hosting." />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1120'/%3E%3Ccircle cx='18' cy='44' r='6' fill='%2334d399'/%3E%3Ccircle cx='46' cy='24' r='6' fill='%2338bdf8'/%3E%3Cpath d='M21 38 C24 18, 38 14, 43 21' stroke='%2338bdf8' stroke-width='4' stroke-linecap='round' fill='none'/%3E%3C/svg%3E" />
@@ -720,7 +720,7 @@
         </h1>
 
         <p class="hero-sub">
-          A 3.5 MB zero-GC Rust localhost tunnel with multiplexed binary streaming, full WebSocket passthrough, a built-in live inspector UI, and free single-port self-hosting.
+          A 4 MB zero-GC Rust localhost tunnel with multiplexed binary streaming, full WebSocket passthrough, a built-in live inspector UI, and free single-port self-hosting.
         </p>
 
         <div class="hero-actions">
@@ -804,11 +804,11 @@
 
         <div class="metrics">
           <div class="metric-card">
-            <div class="metric-val cyan">+0.29 ms</div>
+            <div class="metric-val cyan">+0.41 ms</div>
             <div class="metric-label">Added median proxy latency</div>
           </div>
           <div class="metric-card">
-            <div class="metric-val emerald">46,919 req/s</div>
+            <div class="metric-val emerald">50,031 req/s</div>
             <div class="metric-label">Loopback throughput (32c)</div>
           </div>
           <div class="metric-card">
@@ -816,7 +816,7 @@
             <div class="metric-label">Stripped relay binary size</div>
           </div>
           <div class="metric-card">
-            <div class="metric-val">5.4 MB</div>
+            <div class="metric-val">10.6 MB</div>
             <div class="metric-label">Relay post-load RAM (RSS)</div>
           </div>
         </div>
@@ -891,7 +891,7 @@
           <div class="sec-kicker">Measured Performance</div>
           <h2>Flat tail latency. Tiny footprint.</h2>
           <p class="sec-desc">
-            Benchmarked with stripped thin-LTO release binaries on Apple M1 (macOS arm64): 3,000 HTTP requests at concurrency 32 with the live inspector enabled.
+            Benchmarked with stripped thin-LTO release binaries on Apple M1 (macOS arm64): 30,000 HTTP requests at concurrency 32 and one 512 MiB streamed download, with the live inspector enabled. Each figure is the median of three runs on loopback.
           </p>
         </div>
 
@@ -901,27 +901,27 @@
             <p class="bench-sub">Direct localhost vs. full round-trip through localhop-server + localhop CLI + Inspector</p>
 
             <div class="bar-group">
-              <div class="bar-label"><span>p50 (median)</span><span>Direct 0.33ms &middot; localhop 0.81ms (+0.48ms)</span></div>
-              <div class="bar-track"><div class="bar-fill fill-cyan" style="width: 35%"></div></div>
+              <div class="bar-label"><span>p50 (median)</span><span>Direct 0.20ms &middot; localhop 0.61ms (+0.41ms)</span></div>
+              <div class="bar-track"><div class="bar-fill fill-cyan" style="width: 24%"></div></div>
             </div>
 
             <div class="bar-group">
-              <div class="bar-label"><span>p95</span><span>Direct 0.74ms &middot; localhop 1.51ms (+0.77ms)</span></div>
-              <div class="bar-track"><div class="bar-fill fill-cyan" style="width: 65%"></div></div>
+              <div class="bar-label"><span>p95</span><span>Direct 0.40ms &middot; localhop 0.94ms (+0.54ms)</span></div>
+              <div class="bar-track"><div class="bar-fill fill-cyan" style="width: 38%"></div></div>
             </div>
 
             <div class="bar-group">
-              <div class="bar-label"><span>p99</span><span>Direct 1.34ms &middot; localhop 1.86ms (+0.52ms)</span></div>
-              <div class="bar-track"><div class="bar-fill fill-cyan" style="width: 80%"></div></div>
+              <div class="bar-label"><span>p99</span><span>Direct 0.82ms &middot; localhop 1.35ms (+0.53ms)</span></div>
+              <div class="bar-track"><div class="bar-fill fill-cyan" style="width: 54%"></div></div>
             </div>
 
             <div class="bar-group">
-              <div class="bar-label"><span>p99.9</span><span>Direct 1.79ms &middot; localhop 2.33ms (+0.54ms)</span></div>
+              <div class="bar-label"><span>p99.9</span><span>Direct 1.84ms &middot; localhop 2.49ms (+0.65ms)</span></div>
               <div class="bar-track"><div class="bar-fill fill-indigo" style="width: 100%"></div></div>
             </div>
 
             <div class="bench-note">
-              Reproduce locally in one command: <code>./scripts/bench.sh</code>
+              A 512 MiB streamed download moves at about 2.5 GiB/s through the tunnel. Reproduce locally in one command: <code>./scripts/bench.sh</code>
             </div>
           </div>
 
@@ -930,12 +930,12 @@
             <p class="bench-sub">Stripped binary size and typical active RAM (RSS)</p>
 
             <div class="bar-group">
-              <div class="bar-label"><span>localhop CLI (Rust)</span><span>3.5 MB &middot; 6.9 MB RAM</span></div>
+              <div class="bar-label"><span>localhop CLI (Rust)</span><span>4.0 MB &middot; 11.2 MB RAM</span></div>
               <div class="bar-track"><div class="bar-fill fill-cyan" style="width: 11%"></div></div>
             </div>
 
             <div class="bar-group">
-              <div class="bar-label"><span>localhop-server (Rust)</span><span>2.4 MB &middot; 5.6 MB RAM</span></div>
+              <div class="bar-label"><span>localhop-server (Rust)</span><span>2.6 MB &middot; 10.6 MB RAM</span></div>
               <div class="bar-track"><div class="bar-fill fill-cyan" style="width: 8%"></div></div>
             </div>
 
@@ -986,13 +986,13 @@
               </tr>
               <tr>
                 <td>CLI Binary Size</td>
-                <td class="hl"><strong>3.5 MB</strong> (relay: 2.4 MB)</td>
+                <td class="hl"><strong>4.0 MB</strong> (relay: 2.6 MB)</td>
                 <td>~25 to 40 MB</td>
                 <td>~30 to 50 MB</td>
               </tr>
               <tr>
                 <td>Typical Memory (RSS)</td>
-                <td class="hl"><strong>4 to 7 MB</strong></td>
+                <td class="hl"><strong>4 to 11 MB</strong></td>
                 <td>64 to 128 MB</td>
                 <td>30 to 60 MB (idle)</td>
               </tr>

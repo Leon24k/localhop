@@ -2,7 +2,7 @@
 
 Seamless, ultra-low-latency Rust localhost tunnel with a built-in live HTTP & webhook inspector and 1-click replay UI.
 
-This npm package downloads the native prebuilt Rust binary (~3.5 MB, zero garbage collector) from [GitHub Releases](https://github.com/Leon24k/localhop/releases) — no Rust toolchain required.
+This npm package downloads the native prebuilt Rust binary (~4 MB, zero garbage collector) from [GitHub Releases](https://github.com/Leon24k/localhop/releases) — no Rust toolchain required.
 
 ## Usage
 

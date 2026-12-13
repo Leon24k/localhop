@@ -13,8 +13,8 @@
     <a href="https://crates.io/crates/localhop"><img src="https://img.shields.io/crates/v/localhop?style=flat-square&logo=rust&color=f74c00" alt="crates.io" /></a>
     <a href="https://www.npmjs.com/package/localhop"><img src="https://img.shields.io/npm/v/localhop?style=flat-square&logo=npm&color=cb3837" alt="npm" /></a>
     <a href="#benchmarks"><img src="https://img.shields.io/badge/Relay%20Binary-2.6%20MB-10b981?style=flat-square" alt="Relay Binary 2.6 MB" /></a>
-    <a href="#benchmarks"><img src="https://img.shields.io/badge/Added%20p50-+0.29ms-6366f1?style=flat-square" alt="Added p50 +0.29ms" /></a>
-    <a href="#benchmarks"><img src="https://img.shields.io/badge/Throughput-46.9k%20req%2Fs-38bdf8?style=flat-square" alt="Throughput 46.9k req/s" /></a>
+    <a href="#benchmarks"><img src="https://img.shields.io/badge/Added%20p50-+0.41ms-6366f1?style=flat-square" alt="Added p50 +0.41ms" /></a>
+    <a href="#benchmarks"><img src="https://img.shields.io/badge/Throughput-50k%20req%2Fs-38bdf8?style=flat-square" alt="Throughput 50k req/s" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-94a3b8?style=flat-square" alt="MIT License" /></a>
   </p>
 
@@ -40,7 +40,7 @@ Most commercial tunnels enforce monthly request caps, browser interstitial warni
 
 **`localhop`** combines both in two tiny, zero-GC Rust binaries:
 
-- **Zero-JSON Binary Multiplexing & Single-Frame Fast Path** — Hot-path HTTP headers and small payloads (`<= 16 KiB`) travel in a single compact binary frame (`+0.29 ms` median overhead, `46,919 req/s` loopback) with zero streaming channel allocations on the relay.
+- **Zero-JSON Binary Multiplexing & Single-Frame Fast Path** — Hot-path HTTP headers and small payloads (`<= 16 KiB`) travel in a single compact binary frame (`+0.41 ms` median overhead, `50,031 req/s` loopback) with zero streaming channel allocations on the relay.
 - **Built-In Live Chaos & Fault Injection** — Simulate slow networks (`--chaos-delay-ms`, `--chaos-jitter-ms`) and synthetic `503`/`429`/`500` webhook failures (`--chaos-fail-rate`, `--chaos-path`) from the CLI or toggle live inside `:4040` with zero restart and zero overhead when off.
 - **Full WebSocket Passthrough** — Works seamlessly with Vite HMR, Next.js Fast Refresh, Socket.IO, and custom WebSocket backends over the same multiplexed tunnel.
 - **Built-In Live Inspector & Offline Replay (`localhost:4040`)** — Watch incoming requests and webhooks stream live over SSE with auto `gzip`/`deflate` JSON decoding, **1-click Replay**, **Edit & Replay**, **Export/Import JSON fixtures**, and **Copy as cURL**.
@@ -78,30 +78,43 @@ Most commercial tunnels enforce monthly request caps, browser interstitial warni
 
 ## Benchmarks
 
-Measured with release binaries (`lto = "thin"`, `strip = true`, `opt-level = 3`) on **Apple M1 (macOS arm64)** running **3,000 HTTP requests at concurrency 32** against a local Axum upstream (`./scripts/bench.sh`):
+Measured with release binaries (`lto = "thin"`, `strip = true`, `opt-level = 3`) on **Apple M1 (macOS arm64)**: **30,000 HTTP requests at concurrency 32**, then one **512 MiB streamed download**, against a local Axum upstream (`./scripts/bench.sh`). Each figure is the median of three runs. Everything runs on loopback, so this measures the overhead that `localhop` adds, not internet latency.
 
 ### Throughput & Tail Latency (Loopback Proxy Overhead)
 
 | Path | Throughput | p50 | p95 | p99 | p99.9 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Direct (`localhost:13001`)** | `88,279 req/s` | `0.32 ms` | `0.69 ms` | `1.11 ms` | `1.57 ms` |
-| **Through `localhop` (Inspector ON)** | **`43,936 req/s`** | **`0.63 ms`** | **`1.42 ms`** | `3.20 ms` | `3.91 ms` |
-| **Through `localhop` (`--no-inspector`)** | **`46,919 req/s`** | **`0.61 ms`** | **`1.11 ms`** | `2.90 ms` | `3.63 ms` |
-| **Net Median Overhead (`p50`)** | — | **`+0.29 ms`** | **`+0.34 ms`** | — | — |
+| **Direct (`localhost:13001`)** | `140,152 req/s` | `0.20 ms` | `0.40 ms` | `0.82 ms` | `1.84 ms` |
+| **Through `localhop` (Inspector ON)** | **`50,031 req/s`** | **`0.61 ms`** | **`0.94 ms`** | `1.35 ms` | `2.49 ms` |
+| **Through `localhop` (`--no-inspector`)** | **`52,041 req/s`** | **`0.58 ms`** | **`0.92 ms`** | `1.24 ms` | `3.00 ms` |
+| **Added by `localhop` (Inspector ON)** | — | **`+0.41 ms`** | **`+0.54 ms`** | `+0.53 ms` | `+0.65 ms` |
 
-> Small HTTP requests and responses (`<= 16 KiB`) use `localhop`'s zero-JSON single-frame binary fast path (`RequestInline` / `ResponseInline`) and batched WebSocket writes (`feed` + `flush`), keeping median proxy overhead under **300 microseconds**.
+> Small HTTP requests and responses (`<= 16 KiB`) use `localhop`'s zero-JSON single-frame binary fast path (`RequestInline` / `ResponseInline`) and batched WebSocket writes (`feed` + `flush`). A request crosses two extra processes (relay and CLI) and comes back for about **0.4 ms** at the median.
+
+### Streamed Download Throughput (One 512 MiB Response)
+
+| Path | Throughput |
+| :--- | ---: |
+| **Direct (`localhost:13001`)** | `5,899 MiB/s` |
+| **Through `localhop` (Inspector ON)** | **`2,480 MiB/s`** |
+| **Through `localhop` (`--no-inspector`)** | **`2,578 MiB/s`** |
+
+> Large responses are streamed in multiple frames under per-stream flow control. The 1 MiB credit window is not the limit here: on loopback the tunnel moves about 2.5 GiB/s.
 
 ### Footprint (Binary Size & Memory RSS)
 
-| Component | Stripped Binary Size | Idle RSS | Post-Load RSS *(3k reqs @ 32c)* |
+| Component | Stripped Binary Size | Idle RSS | Post-Load RSS *(30k reqs @ 32c + 512 MiB download)* |
 | :--- | ---: | ---: | ---: |
-| **`localhop-server`** *(Axum relay)* | **`2.6 MB`** | `4.0 MB` | **`5.4 MB`** |
-| **`localhop`** *(CLI + Inspector + Chaos + Gzip + TOML)* | **`3.9 MB`** | `4.7 MB` | `7.7 – 8.2 MB` |
+| **`localhop-server`** *(Axum relay)* | **`2.6 MB`** | `4.1 MB` | **`10.6 MB`** |
+| **`localhop`** *(CLI + Inspector + Chaos + Gzip + TOML)* | **`4.0 MB`** | `4.8 MB` | `11.2 MB` |
 
 ### Reproduce on Your Machine
 
 ```bash
 ./scripts/bench.sh
+
+# Longer or shorter runs, no rebuild needed:
+BENCH_REQUESTS=100000 BENCH_CONCURRENCY=64 BENCH_DOWNLOAD_MIB=2048 ./scripts/bench.sh
 ```
 
 ---
@@ -113,9 +126,9 @@ Measured with release binaries (`lto = "thin"`, `strip = true`, `opt-level = 3`)
 | Feature / Metric | **`localhop`** | **`ngrok`** *(Free)* | **Cloudflare Tunnel (`cloudflared`)** |
 | :--- | :--- | :--- | :--- |
 | **Language & Runtime** | **Rust (Zero GC)** | Go (Garbage Collected) | Go (Garbage Collected) |
-| **CLI Binary Size** | **`3.5 MB`** *(relay: `2.4 MB`)* | ~25 – 40 MB | ~30 – 50 MB |
-| **Typical Memory (RSS)** | **`4 – 7 MB`** | ~64 – 128 MB | ~30 – 60 MB *(idle)* |
-| **Proxy Added Overhead (p99)** | **`~0.52 ms`** *(loopback)* | Low *(depends on nearest PoP)* | Low *(depends on nearest PoP)* |
+| **CLI Binary Size** | **`4.0 MB`** *(relay: `2.6 MB`)* | ~25 – 40 MB | ~30 – 50 MB |
+| **Typical Memory (RSS)** | **`4 – 11 MB`** | ~64 – 128 MB | ~30 – 60 MB *(idle)* |
+| **Proxy Added Overhead (p99)** | **`~0.53 ms`** *(loopback)* | Low *(depends on nearest PoP)* | Low *(depends on nearest PoP)* |
 | **Built-In Live Inspector & Replay UI** | **Yes (`:4040` SSE + Edit & Replay + cURL)** | Yes (`:4040`) | No *(logs / Zero Trust only)* |
 | **Free Monthly Request Limit** | **Unlimited** *(self-hosted)* | 20,000 reqs / mo | Unlimited |
 | **Free Monthly Bandwidth** | **Host-dependent** *(no tool cap)* | 1 GB / mo | Unlimited *(HTTP/S)* |

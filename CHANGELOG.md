@@ -18,6 +18,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **End-to-end test suite:** The real CLI session loop now runs against the real relay in tests, covering stalled downloads, stalled uploads, stalled WebSockets and 12 MiB bodies in both directions.
 - **Trusted proxy hop count (`--trusted-proxy-hops` / `LOCALHOP_TRUSTED_PROXY_HOPS`, default `1`):** With `--trust-proxy`, `localhop-server` now takes the client IP from the `X-Forwarded-For` entry that many positions from the right. Relays behind more than one proxy (for example a CDN and a load balancer) can now rate limit real clients instead of the nearest proxy. The resolved address and the full chain are logged at `debug` level when a tunnel connects.
 
+### Changed
+- **Benchmark covers more and samples more:** `./scripts/bench.sh` now sends `30,000` requests (was `3,000`) and adds a `512 MiB` streamed download, the path that uses multi-frame streaming and flow control. `BENCH_REQUESTS`, `BENCH_CONCURRENCY` and `BENCH_DOWNLOAD_MIB` change the run without a rebuild. All figures in the README and on the website were measured again with this version (median of three runs); the older figures came from several different versions.
+- **Relay Docker image:** built with `--locked` from `Cargo.lock`, and runs as a non-root user.
+- **CI:** tests now also run on macOS and Windows, the shell installer and the npm wrapper are run against the latest release, and the relay Docker image is built and health-checked on every push.
+
 ### Security
 - **Frame decoder bounds:** `localhop-protocol` now checks the header count and inline body length against the bytes that remain in the frame before it reserves memory. Fuzz-style tests cover truncated, corrupted and random frames.
 
