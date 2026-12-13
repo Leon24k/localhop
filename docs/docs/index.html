@@ -953,15 +953,17 @@ localhop 3000</code></pre>
           All requests of a tunnel share one WebSocket connection. Flow control makes sure that one slow stream does not stop the other streams.
         </p>
         <ul>
-          <li>Each streamed HTTP body has a credit window of <code>1 MiB</code>. The sender subtracts the size of each <code>RequestBody</code> or <code>ResponseBody</code> frame from the window.</li>
-          <li>When the window is empty, the sender waits. It sends no more body frames for that stream.</li>
-          <li>The receiver returns credit with a <code>WindowUpdate</code> frame after the final consumer reads the data. The final consumer is the public HTTP client for a response, and the local application for a request.</li>
-          <li>The sender splits body data into frames of <code>256 KiB</code> or less.</li>
-          <li>If a CLI sends more data than its credit, the relay cancels that stream. The other streams continue.</li>
+          <li>Each streamed HTTP body has a credit window of <code>1 MiB</code>. Each direction of a proxied WebSocket also has a window of <code>1 MiB</code>.</li>
+          <li>The sender subtracts the size of each <code>RequestBody</code>, <code>ResponseBody</code>, or <code>WsMessage</code> frame from the window.</li>
+          <li>When the window is empty, the sender waits. It sends no more frames for that stream.</li>
+          <li>The receiver returns credit with a <code>WindowUpdate</code> frame after the final consumer reads the data. The final consumer is the public client for data from the local application, and the local application for data from the public client.</li>
+          <li>The sender splits HTTP body data into frames of <code>256 KiB</code> or less.</li>
+          <li>A WebSocket message cannot be split. A message larger than <code>512 KiB</code> uses <code>512 KiB</code> of credit.</li>
+          <li>If a CLI sends more data than its credit, the relay cancels that HTTP stream or closes that WebSocket. The other streams continue.</li>
         </ul>
         <div class="callout callout-note">
           <span class="callout-title">Note</span>
-          <p>Flow control applies to HTTP request and response bodies. Inline frames (<code>16 KiB</code> or less) and WebSocket messages do not use credit.</p>
+          <p>Inline frames (<code>16 KiB</code> or less) do not use credit.</p>
         </div>
       </section>
 

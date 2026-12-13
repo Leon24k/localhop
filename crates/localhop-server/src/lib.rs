@@ -39,7 +39,6 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 const OUTBOUND_CHANNEL_CAPACITY: usize = 512;
-const WS_CHANNEL_CAPACITY: usize = 128;
 const MAX_TRACKED_RATE_LIMIT_IPS: usize = 10_000;
 const RELAY_LANDING_HTML: &str = include_str!("landing.html");
 
@@ -220,9 +219,12 @@ enum PendingHttp {
     Streaming(StreamSender<BodyItem>),
 }
 
+/// One proxied WebSocket message: `(is_binary, payload)`.
+type WsItem = (bool, Bytes);
+
 struct PendingWs {
     opened_tx: Option<oneshot::Sender<WsOpened>>,
-    msg_tx: mpsc::Sender<(bool, Bytes)>,
+    msg_tx: StreamSender<WsItem>,
 }
 
 struct TunnelSession {
@@ -233,8 +235,9 @@ struct TunnelSession {
     expected_basic_auth: Option<String>,
     /// True when the client negotiated per-stream flow control (protocol revision 2+).
     flow_control: bool,
-    /// Send-side credit for request bodies that are being uploaded to the client.
-    upload_windows: DashMap<u64, Arc<SendWindow>>,
+    /// Send-side credit for everything streamed to the client: request bodies that
+    /// are being uploaded and messages of proxied WebSockets, keyed by stream id.
+    send_windows: DashMap<u64, Arc<SendWindow>>,
 }
 
 impl TunnelSession {
@@ -250,7 +253,7 @@ impl TunnelSession {
             next_req_id: AtomicU64::new(1),
             expected_basic_auth: basic_auth.map(|creds| format_basic_auth_header(&creds)),
             flow_control,
-            upload_windows: DashMap::new(),
+            send_windows: DashMap::new(),
         }
     }
 
@@ -273,9 +276,10 @@ impl TunnelSession {
         }
     }
 
-    /// Stops the upload of a request body: nobody will read the rest of it.
-    fn close_upload(&self, req_id: u64) {
-        if let Some((_, window)) = self.upload_windows.remove(&req_id) {
+    /// Stops sending on a stream (an upload or a proxied WebSocket): nobody will
+    /// read the rest. A sender that waits for credit wakes up and gives up.
+    fn close_send(&self, req_id: u64) {
+        if let Some((_, window)) = self.send_windows.remove(&req_id) {
             window.close();
         }
     }
@@ -283,7 +287,13 @@ impl TunnelSession {
     /// Forgets a request that ended without a response from the tunnel.
     fn abandon(&self, req_id: u64) {
         self.pending_http.remove(&req_id);
-        self.close_upload(req_id);
+        self.close_send(req_id);
+    }
+
+    /// Ends a proxied WebSocket in both directions.
+    fn close_ws(&self, req_id: u64) {
+        self.pending_ws.remove(&req_id);
+        self.close_send(req_id);
     }
 }
 
@@ -326,7 +336,7 @@ impl Stream for CancelOnDropStream {
 
 impl Drop for CancelOnDropStream {
     fn drop(&mut self) {
-        self.session.close_upload(self.req_id);
+        self.session.close_send(self.req_id);
         if !self.completed {
             self.session.pending_http.remove(&self.req_id);
             self.session.send_control(Frame::Cancel {
@@ -708,7 +718,7 @@ async fn handle_tunnel_socket(
         match next_msg {
             Message::Binary(raw) => match Frame::decode(raw) {
                 Ok(Frame::ResponseInline(inline)) => {
-                    session.close_upload(inline.req_id);
+                    session.close_send(inline.req_id);
                     if let Some((_, PendingHttp::AwaitingHead(tx))) =
                         session.pending_http.remove(&inline.req_id)
                     {
@@ -770,10 +780,10 @@ async fn handle_tunnel_socket(
                 }
                 Ok(Frame::ResponseEnd { req_id }) => {
                     session.pending_http.remove(&req_id);
-                    session.close_upload(req_id);
+                    session.close_send(req_id);
                 }
                 Ok(Frame::Cancel { req_id }) => {
-                    session.close_upload(req_id);
+                    session.close_send(req_id);
                     if let Some((_, PendingHttp::Streaming(body_tx))) =
                         session.pending_http.remove(&req_id)
                     {
@@ -787,7 +797,7 @@ async fn handle_tunnel_socket(
                     }
                 }
                 Ok(Frame::WindowUpdate { req_id, credit }) => {
-                    if let Some(window) = session.upload_windows.get(&req_id) {
+                    if let Some(window) = session.send_windows.get(&req_id) {
                         window.grant(credit);
                     }
                 }
@@ -804,14 +814,26 @@ async fn handle_tunnel_socket(
                     payload,
                 }) => {
                     let msg_tx = session.pending_ws.get(&req_id).map(|e| e.msg_tx.clone());
-                    if let Some(tx) = msg_tx
-                        && tx.send((is_binary, payload)).await.is_err()
-                    {
-                        session.pending_ws.remove(&req_id);
+                    if let Some(tx) = msg_tx {
+                        let len = payload.len();
+                        match tx.push((is_binary, payload), len) {
+                            Ok(Push::Queued) => {}
+                            Ok(Push::Overrun) if session.flow_control => {
+                                warn!(
+                                    tunnel_id = %tunnel_id,
+                                    req_id,
+                                    "client ignored the websocket flow-control window"
+                                );
+                                session.close_ws(req_id);
+                                session.send_control(Frame::WsClose { req_id });
+                            }
+                            Ok(Push::Overrun) => tx.wait_for_room().await,
+                            Err(_) => session.close_ws(req_id),
+                        }
                     }
                 }
                 Ok(Frame::WsClose { req_id }) => {
-                    session.pending_ws.remove(&req_id);
+                    session.close_ws(req_id);
                 }
                 Ok(Frame::Ping { ts_us }) => {
                     if let Ok(pong) = (Frame::Pong { ts_us }).encode() {
@@ -845,10 +867,10 @@ async fn handle_tunnel_socket(
         }
     }
     session.pending_http.clear();
-    for entry in session.upload_windows.iter() {
+    for entry in session.send_windows.iter() {
         entry.value().close();
     }
-    session.upload_windows.clear();
+    session.send_windows.clear();
     session.pending_ws.clear();
     writer_handle.abort();
     info!(tunnel_id = %tunnel_id, "tunnel disconnected");
@@ -1391,14 +1413,14 @@ async fn proxy_to_tunnel(
 
         let window = session.flow_control.then(|| {
             let window = SendWindow::new();
-            session.upload_windows.insert(req_id, window.clone());
+            session.send_windows.insert(req_id, window.clone());
             window
         });
         let upload_session = session.clone();
         let max_body = state.config.max_body_bytes;
         tokio::spawn(async move {
             pump_upload(&upload_session, req_id, body, window, max_body, err_tx).await;
-            upload_session.upload_windows.remove(&req_id);
+            upload_session.send_windows.remove(&req_id);
         });
     }
 
@@ -1513,7 +1535,13 @@ async fn proxy_ws_to_tunnel(
     let req_id = session.next_req_id.fetch_add(1, Ordering::Relaxed);
 
     let (opened_tx, opened_rx) = oneshot::channel();
-    let (msg_tx, mut msg_rx) = mpsc::channel::<(bool, Bytes)>(WS_CHANNEL_CAPACITY);
+    let (msg_tx, mut msg_rx) = stream_channel::<WsItem>();
+    // Credit for messages from the public client towards the local app.
+    let window = session.flow_control.then(|| {
+        let window = SendWindow::new();
+        session.send_windows.insert(req_id, window.clone());
+        window
+    });
 
     session.pending_ws.insert(
         req_id,
@@ -1529,25 +1557,25 @@ async fn proxy_ws_to_tunnel(
         headers,
     });
     let Ok(encoded) = open_frame.encode() else {
-        session.pending_ws.remove(&req_id);
+        session.close_ws(req_id);
         return (StatusCode::INTERNAL_SERVER_ERROR, "ws encode error").into_response();
     };
     if session.outbound_tx.send(encoded).await.is_err() {
-        session.pending_ws.remove(&req_id);
+        session.close_ws(req_id);
         return (StatusCode::BAD_GATEWAY, "tunnel disconnected").into_response();
     }
 
     match tokio::time::timeout(Duration::from_secs(10), opened_rx).await {
         Ok(Ok(opened)) if opened.accepted => {}
         Ok(Ok(opened)) => {
-            session.pending_ws.remove(&req_id);
+            session.close_ws(req_id);
             let msg = opened
                 .error
                 .unwrap_or_else(|| "local upstream rejected websocket upgrade".to_string());
             return (StatusCode::BAD_GATEWAY, msg).into_response();
         }
         _ => {
-            session.pending_ws.remove(&req_id);
+            session.close_ws(req_id);
             return (
                 StatusCode::GATEWAY_TIMEOUT,
                 "localhop: websocket upstream timed out",
@@ -1559,6 +1587,7 @@ async fn proxy_ws_to_tunnel(
     ws_upgrade.on_upgrade(move |socket| async move {
         let (mut pub_tx, mut pub_rx) = socket.split();
 
+        let credit_session = session.clone();
         let to_public = tokio::spawn(async move {
             while let Some((is_binary, payload)) = msg_rx.recv().await {
                 let msg = if is_binary {
@@ -1572,45 +1601,48 @@ async fn proxy_ws_to_tunnel(
                 if pub_tx.send(msg).await.is_err() {
                     break;
                 }
+                // The public client took the message: let the local app send more.
+                if credit_session.flow_control
+                    && let Some(credit) = msg_rx.take_credit()
+                    && let Ok(update) = (Frame::WindowUpdate { req_id, credit }).encode()
+                    && credit_session.outbound_tx.send(update).await.is_err()
+                {
+                    break;
+                }
             }
             let _ = pub_tx.send(Message::Close(None)).await;
         });
 
         while let Some(Ok(msg)) = pub_rx.next().await {
-            match msg {
-                Message::Text(text) => {
-                    if let Ok(bytes) = (Frame::WsMessage {
-                        req_id,
-                        is_binary: false,
-                        payload: Bytes::copy_from_slice(text.as_bytes()),
-                    })
-                    .encode()
-                        && session.outbound_tx.send(bytes).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                Message::Binary(data) => {
-                    if let Ok(bytes) = (Frame::WsMessage {
-                        req_id,
-                        is_binary: true,
-                        payload: data,
-                    })
-                    .encode()
-                        && session.outbound_tx.send(bytes).await.is_err()
-                    {
-                        break;
-                    }
-                }
+            let (is_binary, payload) = match msg {
+                Message::Text(text) => (false, Bytes::copy_from_slice(text.as_bytes())),
+                Message::Binary(data) => (true, data),
                 Message::Close(_) => break,
-                _ => {}
+                _ => continue,
+            };
+            // Wait until the local app has taken earlier messages. The window is
+            // closed when the other side ends the WebSocket.
+            if let Some(window) = &window
+                && window.reserve(payload.len()).await.is_err()
+            {
+                break;
+            }
+            if let Ok(bytes) = (Frame::WsMessage {
+                req_id,
+                is_binary,
+                payload,
+            })
+            .encode()
+                && session.outbound_tx.send(bytes).await.is_err()
+            {
+                break;
             }
         }
 
         if let Ok(close) = (Frame::WsClose { req_id }).encode() {
             let _ = session.outbound_tx.send(close).await;
         }
-        session.pending_ws.remove(&req_id);
+        session.close_ws(req_id);
         to_public.abort();
     })
 }

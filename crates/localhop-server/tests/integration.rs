@@ -1714,3 +1714,238 @@ async fn upload_waits_for_stream_credit_from_the_client() {
     .await;
     assert_eq!(public.await.unwrap(), StatusCode::CREATED);
 }
+
+/// Answers the `WsOpen` for the next proxied WebSocket and returns its stream id.
+async fn accept_next_websocket(ws_tx: &mut AgentSink, ws_rx: &mut AgentSource) -> u64 {
+    let req_id = loop {
+        if let Frame::WsOpen(open) = next_frame(ws_rx).await {
+            break open.req_id;
+        }
+    };
+    send_frame(
+        ws_tx,
+        Frame::WsOpened(WsOpened {
+            req_id,
+            accepted: true,
+            error: None,
+        }),
+    )
+    .await;
+    req_id
+}
+
+#[tokio::test]
+async fn websocket_messages_wait_for_credit_in_both_directions() {
+    const MSG: usize = 64 * 1024;
+    const DOWN_MSGS: usize = 96; // 6 MiB towards the public client
+    const UP_MSGS: usize = 48; // 3 MiB towards the tunnel client
+    let window = STREAM_WINDOW as usize;
+
+    let (relay, _state) = spawn_relay(Config::default()).await;
+    let (mut ws_tx, mut ws_rx, _) =
+        connect_raw_agent(relay, "flow-ws", Some(PROTOCOL_VERSION)).await;
+
+    let public =
+        tokio::spawn(async move { connect_async(format!("ws://{relay}/t/flow-ws/ws")).await });
+    let req_id = accept_next_websocket(&mut ws_tx, &mut ws_rx).await;
+    let (public_ws, _) = public.await.unwrap().unwrap();
+    let (mut public_tx, mut public_rx) = public_ws.split();
+
+    // Towards the public client: six windows of messages only get through if the
+    // relay returns credit while the public client reads.
+    let reader = tokio::spawn(async move {
+        let mut seen = 0usize;
+        while seen < DOWN_MSGS {
+            match public_rx.next().await {
+                Some(Ok(TungMsg::Binary(data))) => {
+                    assert_eq!(data.len(), MSG);
+                    assert!(
+                        data.iter().all(|b| *b == seen as u8),
+                        "message {seen} arrived corrupted or out of order"
+                    );
+                    seen += 1;
+                }
+                Some(Ok(_)) => {}
+                other => panic!("public websocket ended early: {other:?}"),
+            }
+        }
+        public_rx
+    });
+    let send_window = SendWindow::new();
+    let download = async {
+        let mut sent = 0usize;
+        while sent < DOWN_MSGS {
+            tokio::select! {
+                reserved = send_window.reserve(MSG) => {
+                    reserved.unwrap();
+                    send_frame(
+                        &mut ws_tx,
+                        Frame::WsMessage {
+                            req_id,
+                            is_binary: true,
+                            payload: Bytes::from(vec![sent as u8; MSG]),
+                        },
+                    )
+                    .await;
+                    sent += 1;
+                }
+                frame = next_frame(&mut ws_rx) => {
+                    if let Frame::WindowUpdate { req_id: id, credit } = frame {
+                        assert_eq!(id, req_id);
+                        send_window.grant(credit);
+                    }
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), download)
+        .await
+        .expect("relay stopped returning websocket credit");
+    let _public_rx = tokio::time::timeout(Duration::from_secs(20), reader)
+        .await
+        .expect("public client did not receive every message")
+        .unwrap();
+
+    // Towards the tunnel client: with no credit returned the relay stops at one window.
+    let uploader = tokio::spawn(async move {
+        for i in 0..UP_MSGS {
+            public_tx
+                .send(TungMsg::Binary(Bytes::from(vec![i as u8; MSG])))
+                .await
+                .unwrap();
+        }
+        public_tx
+    });
+    let mut received = 0usize;
+    let mut idle = Duration::from_secs(10);
+    while let Ok(frame) = tokio::time::timeout(idle, next_frame(&mut ws_rx)).await {
+        match frame {
+            Frame::WsMessage {
+                req_id: id,
+                payload,
+                ..
+            } => {
+                assert_eq!(id, req_id);
+                received += payload.len();
+            }
+            Frame::WindowUpdate { .. } => {}
+            other => panic!("unexpected frame before any credit: {other:?}"),
+        }
+        if received > window - MSG {
+            idle = Duration::from_millis(300);
+        }
+    }
+    assert!(
+        received > window - MSG,
+        "only {received} bytes arrived, the window was never used up"
+    );
+    assert!(
+        received <= window,
+        "relay sent {received} bytes without credit, window is {window}"
+    );
+
+    send_frame(
+        &mut ws_tx,
+        Frame::WindowUpdate {
+            req_id,
+            credit: received as u32,
+        },
+    )
+    .await;
+    let rest = async {
+        while received < UP_MSGS * MSG {
+            if let Frame::WsMessage { payload, .. } = next_frame(&mut ws_rx).await {
+                received += payload.len();
+                send_frame(
+                    &mut ws_tx,
+                    Frame::WindowUpdate {
+                        req_id,
+                        credit: payload.len() as u32,
+                    },
+                )
+                .await;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), rest)
+        .await
+        .expect("websocket upload did not resume after credit was returned");
+    assert_eq!(received, UP_MSGS * MSG);
+    let _public_tx = uploader.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_flood_closes_only_that_socket() {
+    const MSG: usize = 64 * 1024;
+    const FLOOD: usize = 64 * 1024 * 1024;
+
+    let (relay, _state) = spawn_relay(Config::default()).await;
+    let (mut ws_tx, mut ws_rx, _) =
+        connect_raw_agent(relay, "flow-ws-flood", Some(PROTOCOL_VERSION)).await;
+
+    // The public client opens a WebSocket and then reads nothing.
+    let public =
+        tokio::spawn(
+            async move { connect_async(format!("ws://{relay}/t/flow-ws-flood/ws")).await },
+        );
+    let req_id = accept_next_websocket(&mut ws_tx, &mut ws_rx).await;
+    let _stalled_socket = public.await.unwrap().unwrap();
+
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let reader = tokio::spawn(async move {
+        loop {
+            if let Frame::WsClose { req_id: id } = next_frame(&mut ws_rx).await {
+                let _ = closed_tx.send(id);
+                return ws_rx;
+            }
+        }
+    });
+    let payload = Bytes::from(vec![7u8; MSG]);
+    for _ in 0..FLOOD / MSG {
+        send_frame(
+            &mut ws_tx,
+            Frame::WsMessage {
+                req_id,
+                is_binary: true,
+                payload: payload.clone(),
+            },
+        )
+        .await;
+    }
+    let closed = tokio::time::timeout(Duration::from_secs(20), closed_rx)
+        .await
+        .expect("relay kept buffering a websocket that ignored its window")
+        .unwrap();
+    assert_eq!(closed, req_id);
+    let mut ws_rx = reader.await.unwrap();
+
+    // The tunnel itself is still healthy.
+    let healthy = tokio::spawn(async move {
+        let req = Request::builder()
+            .uri(format!("http://{relay}/t/flow-ws-flood/ping"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        http_client().request(req).await.unwrap().status()
+    });
+    let next_id = loop {
+        if let Frame::RequestHead(head) = next_frame(&mut ws_rx).await {
+            break head.req_id;
+        }
+    };
+    send_frame(
+        &mut ws_tx,
+        Frame::ResponseInline(ResponseInline {
+            req_id: next_id,
+            status: 200,
+            headers: vec![],
+            local_latency_us: 1,
+            body: Bytes::from_static(b"pong"),
+        }),
+    )
+    .await;
+    let status = tokio::time::timeout(Duration::from_secs(10), healthy)
+        .await
+        .expect("tunnel stopped serving requests after one websocket was closed")
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+}

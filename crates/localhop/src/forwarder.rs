@@ -68,6 +68,15 @@ impl TunnelFlow {
         }
     }
 
+    /// Wakes the sender of one stream. Used when the relay ends a WebSocket.
+    pub fn close(&self, req_id: u64) {
+        if let Some(windows) = &self.windows
+            && let Some(window) = windows.get(&req_id)
+        {
+            window.close();
+        }
+    }
+
     /// Wakes every response that waits for credit. Used when the session ends.
     pub fn close_all(&self) {
         if let Some(windows) = &self.windows {
@@ -90,7 +99,8 @@ impl TunnelFlow {
     }
 }
 
-/// Credit for one streamed response. Unregisters itself when the response task
+/// Credit for one stream towards the relay (a streamed response body or the
+/// messages of a proxied WebSocket). Unregisters itself when the task that owns it
 /// finishes or is aborted by a `Cancel` from the relay.
 struct ResponseWindow {
     windows: Arc<DashMap<u64, Arc<SendWindow>>>,
@@ -771,9 +781,10 @@ impl LocalForwarder {
     pub async fn forward_ws_connection(
         &self,
         open: WsOpen,
-        mut from_tunnel_rx: mpsc::Receiver<(bool, Bytes)>,
+        mut from_tunnel_rx: StreamReceiver<(bool, Bytes)>,
         outbound_tx: mpsc::Sender<Bytes>,
         hub: Option<Arc<InspectorHub>>,
+        flow: TunnelFlow,
     ) {
         let started = Instant::now();
         let req_id = open.req_id;
@@ -849,7 +860,10 @@ impl LocalForwarder {
                 }
 
                 let (mut local_tx, mut local_rx) = local_ws.split();
+                // Credit for messages from the local app towards the public client.
+                let window = flow.open(req_id);
 
+                let credit_tx = flow.enabled().then(|| outbound_tx.clone());
                 let to_local = tokio::spawn(async move {
                     while let Some((is_binary, payload)) = from_tunnel_rx.recv().await {
                         let msg = if is_binary {
@@ -863,38 +877,41 @@ impl LocalForwarder {
                         if local_tx.send(msg).await.is_err() {
                             break;
                         }
+                        // The local app took the message: let the public client send more.
+                        if let Some(credit_tx) = &credit_tx
+                            && let Some(credit) = from_tunnel_rx.take_credit()
+                            && let Ok(update) = (Frame::WindowUpdate { req_id, credit }).encode()
+                            && credit_tx.send(update).await.is_err()
+                        {
+                            break;
+                        }
                     }
                     let _ = local_tx.send(TungMsg::Close(None)).await;
                 });
 
                 while let Some(Ok(msg)) = local_rx.next().await {
-                    match msg {
-                        TungMsg::Text(t) => {
-                            if let Ok(b) = (Frame::WsMessage {
-                                req_id,
-                                is_binary: false,
-                                payload: Bytes::copy_from_slice(t.as_bytes()),
-                            })
-                            .encode()
-                                && outbound_tx.send(b).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                        TungMsg::Binary(data) => {
-                            if let Ok(b) = (Frame::WsMessage {
-                                req_id,
-                                is_binary: true,
-                                payload: data,
-                            })
-                            .encode()
-                                && outbound_tx.send(b).await.is_err()
-                            {
-                                break;
-                            }
-                        }
+                    let (is_binary, payload) = match msg {
+                        TungMsg::Text(t) => (false, Bytes::copy_from_slice(t.as_bytes())),
+                        TungMsg::Binary(data) => (true, data),
                         TungMsg::Close(_) => break,
-                        _ => {}
+                        _ => continue,
+                    };
+                    // Wait until the public client has taken earlier messages. The
+                    // window is closed when the relay ends the WebSocket.
+                    if let Some(window) = &window
+                        && window.credit.reserve(payload.len()).await.is_err()
+                    {
+                        break;
+                    }
+                    if let Ok(b) = (Frame::WsMessage {
+                        req_id,
+                        is_binary,
+                        payload,
+                    })
+                    .encode()
+                        && outbound_tx.send(b).await.is_err()
+                    {
+                        break;
                     }
                 }
 

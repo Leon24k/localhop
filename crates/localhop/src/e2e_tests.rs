@@ -9,10 +9,14 @@ use crate::{
 use axum::{
     Router,
     body::Body,
-    extract::{Query, State},
+    extract::{
+        Query, State,
+        ws::{Message as AxumWsMsg, WebSocketUpgrade},
+    },
     routing::{get, post},
 };
 use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::{
@@ -22,6 +26,7 @@ use hyper_util::{
 use localhop_server::{Config, build_router};
 use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{sync::Notify, task::JoinHandle};
+use tokio_tungstenite::{connect_async, tungstenite::Message as TungMsg};
 
 const MIB: usize = 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
@@ -77,6 +82,32 @@ async fn spawn_local_app(release_sink: Arc<Notify>) -> SocketAddr {
                     release.notified().await;
                     let len = body.collect().await.map(|b| b.to_bytes().len());
                     format!("len={}", len.unwrap_or(0))
+                },
+            ),
+        )
+        .route(
+            "/ws",
+            get(
+                |Query(q): Query<HashMap<String, usize>>, ws: WebSocketUpgrade| async move {
+                    let flood_chunks = q.get("flood_mib").copied().unwrap_or(0) * MIB / CHUNK;
+                    ws.on_upgrade(move |mut socket| async move {
+                        // Push the whole flood without waiting for the peer to read.
+                        for index in 0..flood_chunks {
+                            let msg = AxumWsMsg::Binary(vec![fill_byte(index); CHUNK].into());
+                            if socket.send(msg).await.is_err() {
+                                return;
+                            }
+                        }
+                        // Then echo text back.
+                        while let Some(Ok(msg)) = socket.next().await {
+                            if let AxumWsMsg::Text(text) = msg {
+                                let reply = AxumWsMsg::Text(format!("echo:{text}").into());
+                                if socket.send(reply).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    })
                 },
             ),
         )
@@ -257,4 +288,52 @@ async fn large_bodies_cross_the_tunnel_intact_in_both_directions() {
         .unwrap()
         .to_bytes();
     assert_patterned(&body, SIZE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_websocket_reader_does_not_stall_other_requests() {
+    const FLOOD_MIB: usize = 24;
+    let tunnel = start_tunnel("e2e-slow-ws").await;
+
+    // The local app floods this WebSocket, and the public client reads nothing.
+    let ws_url = format!(
+        "{}/ws?flood_mib={FLOOD_MIB}",
+        tunnel.base.replacen("http://", "ws://", 1)
+    );
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(ws_url))
+        .await
+        .expect("websocket upgrade through the tunnel timed out")
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_tunnel_responsive(&tunnel, "behind a websocket that nobody reads").await;
+
+    // When the client reads again it gets every message, in order.
+    let drain = async {
+        for index in 0..FLOOD_MIB * MIB / CHUNK {
+            match socket.next().await {
+                Some(Ok(TungMsg::Binary(data))) => {
+                    assert_eq!(data.len(), CHUNK);
+                    assert!(
+                        data.iter().all(|b| *b == fill_byte(index)),
+                        "websocket message {index} arrived corrupted or out of order"
+                    );
+                }
+                other => panic!("websocket ended early at message {index}: {other:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), drain)
+        .await
+        .expect("paused websocket did not resume");
+
+    // And the same socket still works in the other direction.
+    socket.send(TungMsg::Text("ping".into())).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .expect("no echo after the flood");
+    match reply {
+        Some(Ok(TungMsg::Text(text))) => assert_eq!(text.as_str(), "echo:ping"),
+        other => panic!("unexpected websocket reply: {other:?}"),
+    }
 }

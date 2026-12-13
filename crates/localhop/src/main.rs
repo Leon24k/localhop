@@ -445,7 +445,7 @@ async fn run_session(
     let in_flight_http: Arc<DashMap<u64, StreamSender<Result<Bytes, io::Error>>>> =
         Arc::new(DashMap::new());
     let in_flight_http_tasks: Arc<DashMap<u64, AbortHandle>> = Arc::new(DashMap::new());
-    let in_flight_ws: Arc<DashMap<u64, mpsc::Sender<(bool, Bytes)>>> = Arc::new(DashMap::new());
+    let in_flight_ws: Arc<DashMap<u64, StreamSender<(bool, Bytes)>>> = Arc::new(DashMap::new());
 
     // Batched WS writer: coalesce ResponseHead + ResponseBody + ResponseEnd into 1 syscall
     let writer = tokio::spawn(async move {
@@ -589,15 +589,16 @@ async fn run_session(
                 }
                 Ok(Frame::WsOpen(open)) => {
                     let req_id = open.req_id;
-                    let (ws_in_tx, ws_in_rx) = mpsc::channel::<(bool, Bytes)>(128);
+                    let (ws_in_tx, ws_in_rx) = stream_channel::<(bool, Bytes)>();
                     in_flight_ws.insert(req_id, ws_in_tx);
 
                     let fwd = forwarder.clone();
                     let out = outbound_tx.clone();
                     let hub_clone = hub.clone();
                     let map = in_flight_ws.clone();
+                    let flow = flow.clone();
                     tokio::spawn(async move {
-                        fwd.forward_ws_connection(open, ws_in_rx, out, hub_clone)
+                        fwd.forward_ws_connection(open, ws_in_rx, out, hub_clone, flow)
                             .await;
                         map.remove(&req_id);
                     });
@@ -609,11 +610,16 @@ async fn run_session(
                 }) => {
                     let tx = in_flight_ws.get(&req_id).map(|e| e.value().clone());
                     if let Some(tx) = tx {
-                        let _ = tx.send((is_binary, payload)).await;
+                        let len = payload.len();
+                        if tx.push((is_binary, payload), len) == Ok(Push::Overrun) && !flow_control
+                        {
+                            tx.wait_for_room().await;
+                        }
                     }
                 }
                 Ok(Frame::WsClose { req_id }) => {
                     in_flight_ws.remove(&req_id);
+                    flow.close(req_id);
                 }
                 Ok(Frame::Pong { ts_us }) => {
                     if let Some(ref h) = hub {

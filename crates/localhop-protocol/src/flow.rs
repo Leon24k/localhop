@@ -3,7 +3,8 @@
 //! Every tunnel carries many HTTP streams over one WebSocket. Without flow control
 //! the peer that reads the socket must either block on a slow stream (which freezes
 //! every other stream on the tunnel) or buffer without limit. These primitives give
-//! each stream its own credit window instead, in the style of HTTP/2:
+//! each stream (an HTTP body or one direction of a proxied WebSocket) its own credit
+//! window instead, in the style of HTTP/2:
 //!
 //! * The sending peer holds a [`SendWindow`] of [`STREAM_WINDOW`] bytes. It reserves
 //!   credit before each body frame and waits when the window is empty.
@@ -32,14 +33,19 @@ pub const STREAM_WINDOW: u32 = 1024 * 1024;
 /// stream costs one small `WindowUpdate` frame per half window.
 const CREDIT_BATCH: u32 = STREAM_WINDOW / 2;
 
-/// Largest body chunk a sender puts in one frame. Bigger chunks are split with
-/// [`split_body`] first.
+/// Most credit a single frame can cost, however large it is.
+///
+/// Liveness: a receiver that has drained its queue can still sit on almost a full
+/// batch of credit it has not reported yet. Whatever is left of the window must be
+/// enough for the most expensive frame, or a sender could wait for credit that
+/// never comes.
+pub const MAX_FRAME_COST: u32 = STREAM_WINDOW - CREDIT_BATCH;
+
+/// Largest HTTP body chunk a sender puts in one frame. Bigger chunks are split with
+/// [`split_body`] first, so HTTP bodies are always charged their exact size.
 pub const MAX_BODY_CHUNK: usize = 256 * 1024;
 
-// Liveness: a receiver that has drained its queue can still sit on almost a full
-// batch of credit it has not reported yet. Whatever is left of the window must be
-// enough for the largest frame, or a sender could wait for credit that never comes.
-const _: () = assert!(MAX_BODY_CHUNK as u32 <= STREAM_WINDOW - CREDIT_BATCH);
+const _: () = assert!(MAX_BODY_CHUNK as u32 <= MAX_FRAME_COST);
 
 /// Splits a body chunk into frames of at most [`MAX_BODY_CHUNK`] bytes without copying.
 pub fn split_body(mut data: Bytes) -> impl Iterator<Item = Bytes> {
@@ -53,13 +59,13 @@ pub fn split_body(mut data: Bytes) -> impl Iterator<Item = Bytes> {
     })
 }
 
-/// Credit charged for a frame of `len` bytes.
+/// Credit charged for a frame of `len` bytes. Both peers must compute it the same way.
 ///
-/// Senders keep frames at or below [`MAX_BODY_CHUNK`]. The cap at the window size
-/// only makes sure that a frame from a peer that does not can never ask for more
-/// credit than exists.
+/// A WebSocket message cannot be split, so one frame can be larger than the whole
+/// window. Its cost is capped at [`MAX_FRAME_COST`]: such a frame can always be sent
+/// once the receiver has caught up, and at most two of them are ever queued.
 pub fn frame_cost(len: usize) -> u32 {
-    len.min(STREAM_WINDOW as usize) as u32
+    len.min(MAX_FRAME_COST as usize) as u32
 }
 
 /// The stream was closed while the sender waited for credit.
@@ -264,18 +270,27 @@ mod tests {
     use std::time::Duration;
 
     const WINDOW: usize = STREAM_WINDOW as usize;
+    /// Half a window: the most a single frame costs, so two of them fill the window.
+    const HALF: usize = MAX_FRAME_COST as usize;
+
+    async fn exhaust(window: &SendWindow) {
+        window.reserve(HALF).await.unwrap();
+        window.reserve(HALF).await.unwrap();
+        assert_eq!(window.available(), 0);
+    }
 
     #[test]
-    fn frame_cost_is_capped_at_the_window() {
+    fn frame_cost_is_capped_below_the_window() {
         assert_eq!(frame_cost(0), 0);
         assert_eq!(frame_cost(4096), 4096);
-        assert_eq!(frame_cost(WINDOW * 3), STREAM_WINDOW);
+        assert_eq!(frame_cost(MAX_BODY_CHUNK), MAX_BODY_CHUNK as u32);
+        assert_eq!(frame_cost(WINDOW * 3), MAX_FRAME_COST);
     }
 
     #[tokio::test]
     async fn send_window_blocks_until_credit_is_granted() {
         let window = SendWindow::new();
-        window.reserve(WINDOW).await.unwrap();
+        exhaust(&window).await;
         assert_eq!(window.available(), 0);
 
         let waiter = {
@@ -316,10 +331,20 @@ mod tests {
     /// must never stop while the consumer keeps reading, whatever the frame size.
     #[tokio::test]
     async fn stream_never_stalls_while_the_consumer_reads() {
-        for frame_len in [1usize, 1000, 64 * 1024, MAX_BODY_CHUNK - 1, MAX_BODY_CHUNK] {
+        // The last sizes are unsplittable WebSocket messages around and above the window.
+        for frame_len in [
+            1usize,
+            1000,
+            64 * 1024,
+            MAX_BODY_CHUNK - 1,
+            MAX_BODY_CHUNK,
+            WINDOW / 2 + 1,
+            WINDOW - 1,
+            WINDOW * 3,
+        ] {
             let frames = (4 * WINDOW / frame_len).clamp(8, 5000);
             let window = SendWindow::new();
-            let (tx, mut rx) = stream_channel::<usize>();
+            let (tx, mut rx) = stream_channel::<()>();
 
             let sender = {
                 let window = window.clone();
@@ -327,7 +352,7 @@ mod tests {
                     for _ in 0..frames {
                         window.reserve(frame_len).await.unwrap();
                         assert_eq!(
-                            tx.push(frame_len, frame_len),
+                            tx.push((), frame_len),
                             Ok(Push::Queued),
                             "a sender inside its window must never overrun"
                         );
@@ -336,8 +361,8 @@ mod tests {
             };
             let consumer = tokio::spawn(async move {
                 let mut received = 0usize;
-                while let Some(len) = rx.recv().await {
-                    received += len;
+                while rx.recv().await.is_some() {
+                    received += 1;
                     if let Some(credit) = rx.take_credit() {
                         window.grant(credit);
                     }
@@ -349,7 +374,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("stream stalled with {frame_len}-byte frames"))
                 .unwrap();
-            assert_eq!(consumer.await.unwrap(), frames * frame_len);
+            assert_eq!(consumer.await.unwrap(), frames);
         }
     }
 
@@ -360,13 +385,13 @@ mod tests {
             .await
             .expect("an oversized frame must not deadlock")
             .unwrap();
-        assert_eq!(window.available(), 0);
+        assert_eq!(window.available(), STREAM_WINDOW - MAX_FRAME_COST);
     }
 
     #[tokio::test]
     async fn closing_the_window_wakes_a_waiting_sender() {
         let window = SendWindow::new();
-        window.reserve(WINDOW).await.unwrap();
+        exhaust(&window).await;
         let waiter = {
             let window = window.clone();
             tokio::spawn(async move { window.reserve(1).await })
@@ -402,7 +427,8 @@ mod tests {
     #[tokio::test]
     async fn wait_for_room_resumes_when_the_consumer_drains() {
         let (tx, mut rx) = stream_channel::<usize>();
-        assert_eq!(tx.push(1, WINDOW), Ok(Push::Queued));
+        assert_eq!(tx.push(1, HALF), Ok(Push::Queued));
+        assert_eq!(tx.push(1, HALF), Ok(Push::Queued));
         assert_eq!(tx.push(2, 1), Ok(Push::Overrun));
 
         let waiter = {
@@ -422,8 +448,9 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_receiver_closes_the_stream() {
         let (tx, rx) = stream_channel::<usize>();
-        assert_eq!(tx.push(1, WINDOW), Ok(Push::Queued));
-        assert_eq!(tx.push(2, WINDOW), Ok(Push::Overrun));
+        assert_eq!(tx.push(1, HALF), Ok(Push::Queued));
+        assert_eq!(tx.push(1, HALF), Ok(Push::Queued));
+        assert_eq!(tx.push(2, 1), Ok(Push::Overrun));
 
         let waiter = {
             let tx = tx.clone();
