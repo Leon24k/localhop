@@ -1949,3 +1949,44 @@ async fn websocket_flood_closes_only_that_socket() {
         .unwrap();
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_that_races_with_tunnel_teardown_fails_fast() {
+    // The agent never answers, so a request that slips into a session that is being
+    // torn down would wait for the full upstream timeout (60 s by default).
+    let (relay, _state) = spawn_relay(Config::default()).await;
+
+    for round in 0..150 {
+        let id = format!("teardown-{round}");
+        let (ws_tx, ws_rx, _) = connect_raw_agent(relay, &id, Some(PROTOCOL_VERSION)).await;
+
+        let requests: Vec<_> = (0..4)
+            .map(|_| {
+                let url = format!("http://{relay}/t/{id}/anything");
+                tokio::spawn(async move {
+                    let req = Request::builder()
+                        .uri(url)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap();
+                    http_client().request(req).await.unwrap().status()
+                })
+            })
+            .collect();
+        // Let the requests start, each round at a slightly different moment.
+        for _ in 0..round % 5 {
+            tokio::task::yield_now().await;
+        }
+        drop(ws_tx);
+        drop(ws_rx);
+
+        for request in requests {
+            let status = tokio::time::timeout(Duration::from_secs(5), request)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("round {round}: request hung in a tunnel that was already gone")
+                })
+                .unwrap();
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+        }
+    }
+}

@@ -30,7 +30,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -238,6 +238,9 @@ struct TunnelSession {
     /// Send-side credit for everything streamed to the client: request bodies that
     /// are being uploaded and messages of proxied WebSockets, keyed by stream id.
     send_windows: DashMap<u64, Arc<SendWindow>>,
+    /// Set when the tunnel connection has ended, before its pending requests are
+    /// failed. A request that registers itself after that point must not wait.
+    closed: AtomicBool,
 }
 
 impl TunnelSession {
@@ -254,7 +257,19 @@ impl TunnelSession {
             expected_basic_auth: basic_auth.map(|creds| format_basic_auth_header(&creds)),
             flow_control,
             send_windows: DashMap::new(),
+            closed: AtomicBool::new(false),
         }
+    }
+
+    /// True once the tunnel connection has ended.
+    ///
+    /// A handler looks up the session and registers its request in two steps, and
+    /// the tunnel can go away in between. Teardown sets this flag first and clears
+    /// the pending maps second, so a handler that checks the flag right after it
+    /// registered is either cleared by teardown or sees the flag. Without the check
+    /// such a request would sit in a dead session until the upstream timeout.
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Queues a small control frame from a context that cannot wait.
@@ -853,6 +868,7 @@ async fn handle_tunnel_socket(
     }
 
     drop(slot_guard);
+    session.closed.store(true, Ordering::Release);
     for entry in session.pending_http.iter() {
         if let PendingHttp::Streaming(body_tx) = entry.value() {
             // Queued behind the chunks that already arrived, so the public client
@@ -1317,6 +1333,10 @@ async fn proxy_to_tunnel(
     session
         .pending_http
         .insert(req_id, PendingHttp::AwaitingHead(resp_tx));
+    if session.is_closed() {
+        session.pending_http.remove(&req_id);
+        return (StatusCode::BAD_GATEWAY, "tunnel disconnected").into_response();
+    }
 
     let is_empty = body.is_end_stream();
     let inline_eligible = !is_empty
@@ -1550,6 +1570,10 @@ async fn proxy_ws_to_tunnel(
             msg_tx,
         },
     );
+    if session.is_closed() {
+        session.close_ws(req_id);
+        return (StatusCode::BAD_GATEWAY, "tunnel disconnected").into_response();
+    }
 
     let open_frame = Frame::WsOpen(WsOpen {
         req_id,
