@@ -24,7 +24,13 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use localhop_server::{Config, build_router};
-use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{sync::Notify, task::JoinHandle};
 use tokio_tungstenite::{connect_async, tungstenite::Message as TungMsg};
 
@@ -126,7 +132,19 @@ struct Tunnel {
     /// Public base URL of the tunnel, without a trailing slash.
     base: String,
     release_sink: Arc<Notify>,
+    relay_state: Arc<localhop_server::AppState>,
+    /// The CLI's TCP connections to the relay, so a test can cut them.
+    relay_links: Arc<Mutex<Vec<JoinHandle<()>>>>,
     cli: JoinHandle<()>,
+}
+
+impl Tunnel {
+    /// Cuts every connection between the CLI and the relay, like a network drop.
+    fn cut_relay_connection(&self) {
+        for link in self.relay_links.lock().unwrap().drain(..) {
+            link.abort();
+        }
+    }
 }
 
 impl Drop for Tunnel {
@@ -135,7 +153,31 @@ impl Drop for Tunnel {
     }
 }
 
+/// Plain TCP forwarder in front of the relay. The CLI connects through it, which
+/// gives tests a way to break the connection without stopping either side.
+async fn spawn_cuttable_link(relay: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<JoinHandle<()>>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let links: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let accepted = links.clone();
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let link = tokio::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(relay).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+            accepted.lock().unwrap().push(link);
+        }
+    });
+    (addr, links)
+}
+
 async fn start_tunnel(id: &str) -> Tunnel {
+    start_tunnel_with(id, ChaosConfig::default()).await
+}
+
+async fn start_tunnel_with(id: &str, chaos: ChaosConfig) -> Tunnel {
     let (relay_app, relay_state) = build_router(Config::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay = listener.local_addr().unwrap();
@@ -156,10 +198,11 @@ async fn start_tunnel(id: &str) -> Tunnel {
         false,
         true,
         vec![],
-        ChaosController::new(ChaosConfig::default()),
+        ChaosController::new(chaos),
     );
+    let (link, relay_links) = spawn_cuttable_link(relay).await;
     let cli = tokio::spawn(run_reconnect_loop(
-        format!("ws://{relay}/_localhop/ws"),
+        format!("ws://{link}/_localhop/ws"),
         Some(id.to_string()),
         None,
         None,
@@ -178,6 +221,8 @@ async fn start_tunnel(id: &str) -> Tunnel {
     Tunnel {
         base: format!("http://{relay}/t/{id}"),
         release_sink,
+        relay_state,
+        relay_links,
         cli,
     }
 }
@@ -186,15 +231,20 @@ fn http_client() -> Client<HttpConnector, Full<Bytes>> {
     Client::builder(TokioExecutor::new()).build(HttpConnector::new())
 }
 
-async fn get_text(url: String) -> String {
+async fn fetch(url: String) -> (http::response::Parts, String) {
     let req = Request::builder()
         .uri(url)
         .body(Full::new(Bytes::new()))
         .unwrap();
-    let resp = http_client().request(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    String::from_utf8(body.to_vec()).unwrap()
+    let (parts, body) = http_client().request(req).await.unwrap().into_parts();
+    let body = body.collect().await.unwrap().to_bytes();
+    (parts, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn get_text(url: String) -> String {
+    let (parts, body) = fetch(url).await;
+    assert_eq!(parts.status, StatusCode::OK);
+    body
 }
 
 /// Sends small requests through the tunnel and fails if any of them hangs.
@@ -335,5 +385,87 @@ async fn slow_websocket_reader_does_not_stall_other_requests() {
     match reply {
         Some(Ok(TungMsg::Text(text))) => assert_eq!(text.as_str(), "echo:ping"),
         other => panic!("unexpected websocket reply: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_reconnects_and_keeps_its_tunnel_id_after_a_connection_drop() {
+    let tunnel = start_tunnel("e2e-reconnect").await;
+    assert_eq!(get_text(format!("{}/hello", tunnel.base)).await, "world");
+
+    tunnel.cut_relay_connection();
+
+    // The CLI comes back on its own, under the same public URL.
+    let recovered = async {
+        loop {
+            let (parts, body) = fetch(format!("{}/hello", tunnel.base)).await;
+            if parts.status == StatusCode::OK {
+                return body;
+            }
+            assert_eq!(
+                parts.status,
+                StatusCode::BAD_GATEWAY,
+                "unexpected answer while the tunnel was down: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let body = tokio::time::timeout(Duration::from_secs(20), recovered)
+        .await
+        .expect("CLI did not reconnect after the connection was cut");
+    assert_eq!(body, "world");
+    assert_eq!(tunnel.relay_state.active_tunnels(), 1);
+    assert!(
+        !tunnel.relay_links.lock().unwrap().is_empty(),
+        "the tunnel must be served by a new connection"
+    );
+
+    // And it survives a second drop just the same.
+    tunnel.cut_relay_connection();
+    let recovered_again = async {
+        loop {
+            let (parts, _) = fetch(format!("{}/hello", tunnel.base)).await;
+            if parts.status == StatusCode::OK && tunnel.relay_state.active_tunnels() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), recovered_again)
+        .await
+        .expect("CLI did not reconnect after a second drop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chaos_faults_reach_the_public_client_only_on_the_configured_path() {
+    let tunnel = start_tunnel_with(
+        "e2e-chaos",
+        ChaosConfig {
+            enabled: true,
+            fail_rate_pct: 100.0,
+            fail_status: 503,
+            path_prefix: "/big".into(),
+            ..ChaosConfig::default()
+        },
+    )
+    .await;
+
+    // Inside the chaos path: every request gets the injected fault.
+    for _ in 0..5 {
+        let (parts, body) = fetch(format!("{}/big?mib=1", tunnel.base)).await;
+        assert_eq!(parts.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            parts.headers.contains_key("x-localhop-chaos"),
+            "an injected fault must be labelled as one"
+        );
+        assert!(body.contains("chaos fault injected"), "{body}");
+    }
+
+    // Outside it: the local app answers as usual.
+    for _ in 0..5 {
+        let (parts, body) = fetch(format!("{}/hello", tunnel.base)).await;
+        assert_eq!(parts.status, StatusCode::OK);
+        assert!(!parts.headers.contains_key("x-localhop-chaos"));
+        assert_eq!(body, "world");
     }
 }
