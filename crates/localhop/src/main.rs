@@ -596,9 +596,11 @@ async fn run_session(
                     let out = outbound_tx.clone();
                     let hub_clone = hub.clone();
                     let map = in_flight_ws.clone();
-                    let flow = flow.clone();
+                    // Opened here, and not in the task, so that a `WsClose` that
+                    // follows at once always finds the window.
+                    let window = flow.open(req_id);
                     tokio::spawn(async move {
-                        fwd.forward_ws_connection(open, ws_in_rx, out, hub_clone, flow)
+                        fwd.forward_ws_connection(open, ws_in_rx, out, hub_clone, window)
                             .await;
                         map.remove(&req_id);
                     });

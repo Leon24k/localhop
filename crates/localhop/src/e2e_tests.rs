@@ -32,7 +32,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -82,6 +82,10 @@ struct LocalApp {
     /// True once the local app is done with a `/gated-big` request, whether it
     /// sent the whole body or the request was dropped.
     gated_done: AtomicBool,
+    /// Bytes that `/ws-slow-reader` has received.
+    ws_received: AtomicUsize,
+    /// True once the WebSocket of `/ws-slow-reader` has ended.
+    ws_ended: AtomicBool,
 }
 
 /// Records the end of a `/gated-big` request, however it ends.
@@ -163,6 +167,52 @@ async fn spawn_local_app(local: Arc<LocalApp>) -> SocketAddr {
                                     }
                                 }
                             }
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/ws-burst-then-close",
+                get(
+                    |Query(q): Query<HashMap<String, usize>>, ws: WebSocketUpgrade| async move {
+                        let chunks = q.get("mib").copied().unwrap_or(1) * MIB / CHUNK;
+                        ws.on_upgrade(move |mut socket| async move {
+                            // Send everything, close, then wait for the peer to finish.
+                            for index in 0..chunks {
+                                let msg = AxumWsMsg::Binary(vec![fill_byte(index); CHUNK].into());
+                                if socket.send(msg).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = socket.send(AxumWsMsg::Close(None)).await;
+                            while let Some(Ok(_)) = socket.next().await {}
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/ws-slow-reader",
+                get(
+                    |State(local): State<Arc<LocalApp>>, ws: WebSocketUpgrade| async move {
+                        ws.on_upgrade(move |socket| async move {
+                            let (mut tx, mut rx) = socket.split();
+                            // Talks all the time, and reads slowly.
+                            let talker = tokio::spawn(async move {
+                                loop {
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                    if tx.send(AxumWsMsg::Text("tick".into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            while let Some(Ok(msg)) = rx.next().await {
+                                if let AxumWsMsg::Binary(data) = msg {
+                                    local.ws_received.fetch_add(data.len(), Ordering::SeqCst);
+                                    tokio::time::sleep(Duration::from_millis(3)).await;
+                                }
+                            }
+                            talker.abort();
+                            local.ws_ended.store(true, Ordering::SeqCst);
                         })
                     },
                 ),
@@ -627,4 +677,100 @@ async fn client_that_leaves_before_the_response_frees_the_local_app() {
     )
     .await;
     assert_tunnel_responsive(&tunnel, "after a client left before its response").await;
+}
+
+/// One side sends a burst and closes while the other side still talks. The burst
+/// is larger than a stream window, so part of it is still queued in the tunnel
+/// when the close arrives. All of it must be delivered, to a slow reader too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn websocket_burst_before_close_reaches_a_public_client_that_keeps_sending() {
+    const BURST_MIB: usize = 4;
+    let tunnel = start_tunnel("e2e-ws-tail-down").await;
+    let ws_url = format!(
+        "{}/ws-burst-then-close?mib={BURST_MIB}",
+        tunnel.base.replacen("http://", "ws://", 1)
+    );
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(ws_url))
+        .await
+        .expect("websocket upgrade through the tunnel timed out")
+        .unwrap();
+    let (mut tx, mut rx) = socket.split();
+
+    let talker = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if tx.send(TungMsg::Text("tick".into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let read = async {
+        let mut messages = 0usize;
+        loop {
+            match rx.next().await {
+                Some(Ok(TungMsg::Binary(data))) => {
+                    assert_eq!(data.len(), CHUNK);
+                    assert!(
+                        data.iter().all(|b| *b == fill_byte(messages)),
+                        "websocket message {messages} arrived corrupted or out of order"
+                    );
+                    messages += 1;
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+                Some(Ok(TungMsg::Close(_))) => return (messages, true),
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return (messages, false),
+            }
+        }
+    };
+    let (messages, clean_close) = tokio::time::timeout(Duration::from_secs(60), read)
+        .await
+        .expect("websocket never ended");
+    talker.abort();
+    assert_eq!(
+        messages,
+        BURST_MIB * MIB / CHUNK,
+        "the end of the burst was lost"
+    );
+    assert!(clean_close, "the public client got no Close frame");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn websocket_burst_before_close_reaches_a_local_app_that_keeps_sending() {
+    const BURST: usize = 4 * MIB;
+    let tunnel = start_tunnel("e2e-ws-tail-up").await;
+    let ws_url = format!(
+        "{}/ws-slow-reader",
+        tunnel.base.replacen("http://", "ws://", 1)
+    );
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(ws_url))
+        .await
+        .expect("websocket upgrade through the tunnel timed out")
+        .unwrap();
+
+    // The public client sends its burst and closes at once.
+    for _ in 0..BURST / CHUNK {
+        socket
+            .send(TungMsg::Binary(vec![3u8; CHUNK].into()))
+            .await
+            .unwrap();
+    }
+    let _ = socket.close(None).await;
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(Ok(_)) = socket.next().await {}
+    })
+    .await;
+
+    wait_for_flag(
+        &tunnel.local.ws_ended,
+        Duration::from_secs(30),
+        "the websocket to the local app never ended",
+    )
+    .await;
+    assert_eq!(
+        tunnel.local.ws_received.load(Ordering::SeqCst),
+        BURST,
+        "the end of the burst never reached the local app"
+    );
 }

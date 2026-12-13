@@ -87,11 +87,15 @@ impl TunnelFlow {
         }
     }
 
-    fn open(&self, req_id: u64) -> Option<ResponseWindow> {
+    /// Opens the send window of one stream. `None` when the relay has no flow control.
+    ///
+    /// For a WebSocket, call this before the relay can send `WsClose` for the
+    /// stream. A close that comes first would find no window to close.
+    pub fn open(&self, req_id: u64) -> Option<StreamWindow> {
         let windows = self.windows.clone()?;
         let window = SendWindow::new();
         windows.insert(req_id, window.clone());
-        Some(ResponseWindow {
+        Some(StreamWindow {
             windows,
             req_id,
             credit: window,
@@ -102,13 +106,13 @@ impl TunnelFlow {
 /// Credit for one stream towards the relay (a streamed response body or the
 /// messages of a proxied WebSocket). Unregisters itself when the task that owns it
 /// finishes or is aborted by a `Cancel` from the relay.
-struct ResponseWindow {
+pub struct StreamWindow {
     windows: Arc<DashMap<u64, Arc<SendWindow>>>,
     req_id: u64,
     credit: Arc<SendWindow>,
 }
 
-impl Drop for ResponseWindow {
+impl Drop for StreamWindow {
     fn drop(&mut self) {
         self.windows.remove(&self.req_id);
     }
@@ -817,7 +821,7 @@ impl LocalForwarder {
         mut from_tunnel_rx: StreamReceiver<(bool, Bytes)>,
         outbound_tx: mpsc::Sender<Bytes>,
         hub: Option<Arc<InspectorHub>>,
-        flow: TunnelFlow,
+        window: Option<StreamWindow>,
     ) {
         let started = Instant::now();
         let req_id = open.req_id;
@@ -893,10 +897,10 @@ impl LocalForwarder {
                 }
 
                 let (mut local_tx, mut local_rx) = local_ws.split();
-                // Credit for messages from the local app towards the public client.
-                let window = flow.open(req_id);
 
-                let credit_tx = flow.enabled().then(|| outbound_tx.clone());
+                // `window` is the credit for messages from the local app towards the
+                // public client. It exists only when the relay has flow control.
+                let credit_tx = window.is_some().then(|| outbound_tx.clone());
                 let to_local = tokio::spawn(async move {
                     while let Some((is_binary, payload)) = from_tunnel_rx.recv().await {
                         let msg = if is_binary {
@@ -922,6 +926,8 @@ impl LocalForwarder {
                     let _ = local_tx.send(TungMsg::Close(None)).await;
                 });
 
+                // False once the relay has ended the WebSocket.
+                let mut forwarding = true;
                 while let Some(Ok(msg)) = local_rx.next().await {
                     let (is_binary, payload) = match msg {
                         TungMsg::Text(t) => (false, Bytes::copy_from_slice(t.as_bytes())),
@@ -929,12 +935,19 @@ impl LocalForwarder {
                         TungMsg::Close(_) => break,
                         _ => continue,
                     };
+                    if !forwarding {
+                        continue;
+                    }
                     // Wait until the public client has taken earlier messages. The
                     // window is closed when the relay ends the WebSocket.
                     if let Some(window) = &window
                         && window.credit.reserve(payload.len()).await.is_err()
                     {
-                        break;
+                        // The public side is done, but what it sent before that can
+                        // still be on its way to the local app. Leave the socket
+                        // open until the app closes it, and only stop forwarding.
+                        forwarding = false;
+                        continue;
                     }
                     if let Ok(b) = (Frame::WsMessage {
                         req_id,

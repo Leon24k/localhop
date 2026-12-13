@@ -397,6 +397,30 @@ impl Drop for PendingRequestGuard {
     }
 }
 
+/// Ends a proxied WebSocket when its handler ends, for whatever reason.
+///
+/// This covers the normal end of the bridge and also the cases where no code
+/// runs afterwards: the local app does not answer in time, or the public client
+/// disconnects during the upgrade.
+struct WsGuard {
+    session: Arc<TunnelSession>,
+    req_id: u64,
+    /// True once the tunnel client knows about this WebSocket and must be told
+    /// that it is over.
+    sent: bool,
+}
+
+impl Drop for WsGuard {
+    fn drop(&mut self) {
+        self.session.close_ws(self.req_id);
+        if self.sent {
+            self.session.send_control(Frame::WsClose {
+                req_id: self.req_id,
+            });
+        }
+    }
+}
+
 pub struct AppState {
     pub config: Config,
     tunnels: DashMap<String, Arc<TunnelSession>>,
@@ -1610,8 +1634,12 @@ async fn proxy_ws_to_tunnel(
             msg_tx,
         },
     );
+    let mut guard = WsGuard {
+        session: session.clone(),
+        req_id,
+        sent: false,
+    };
     if session.is_closed() {
-        session.close_ws(req_id);
         return (StatusCode::BAD_GATEWAY, "tunnel disconnected").into_response();
     }
 
@@ -1621,25 +1649,22 @@ async fn proxy_ws_to_tunnel(
         headers,
     });
     let Ok(encoded) = open_frame.encode() else {
-        session.close_ws(req_id);
         return (StatusCode::INTERNAL_SERVER_ERROR, "ws encode error").into_response();
     };
     if session.outbound_tx.send(encoded).await.is_err() {
-        session.close_ws(req_id);
         return (StatusCode::BAD_GATEWAY, "tunnel disconnected").into_response();
     }
+    guard.sent = true;
 
     match tokio::time::timeout(Duration::from_secs(10), opened_rx).await {
         Ok(Ok(opened)) if opened.accepted => {}
         Ok(Ok(opened)) => {
-            session.close_ws(req_id);
             let msg = opened
                 .error
                 .unwrap_or_else(|| "local upstream rejected websocket upgrade".to_string());
             return (StatusCode::BAD_GATEWAY, msg).into_response();
         }
         _ => {
-            session.close_ws(req_id);
             return (
                 StatusCode::GATEWAY_TIMEOUT,
                 "localhop: websocket upstream timed out",
@@ -1649,6 +1674,8 @@ async fn proxy_ws_to_tunnel(
     }
 
     ws_upgrade.on_upgrade(move |socket| async move {
+        // Dropped when this bridge ends, or when the upgrade never completes.
+        let _guard = guard;
         let (mut pub_tx, mut pub_rx) = socket.split();
 
         let credit_session = session.clone();
@@ -1677,6 +1704,8 @@ async fn proxy_ws_to_tunnel(
             let _ = pub_tx.send(Message::Close(None)).await;
         });
 
+        // False once the local side has ended the WebSocket.
+        let mut forwarding = true;
         while let Some(Ok(msg)) = pub_rx.next().await {
             let (is_binary, payload) = match msg {
                 Message::Text(text) => (false, Bytes::copy_from_slice(text.as_bytes())),
@@ -1684,12 +1713,19 @@ async fn proxy_ws_to_tunnel(
                 Message::Close(_) => break,
                 _ => continue,
             };
+            if !forwarding {
+                continue;
+            }
             // Wait until the local app has taken earlier messages. The window is
             // closed when the other side ends the WebSocket.
             if let Some(window) = &window
                 && window.reserve(payload.len()).await.is_err()
             {
-                break;
+                // The local side is done, but what it sent before that can still
+                // be on its way to the public client. Leave the socket open until
+                // that client closes it, and only stop forwarding.
+                forwarding = false;
+                continue;
             }
             if let Ok(bytes) = (Frame::WsMessage {
                 req_id,
@@ -1703,10 +1739,6 @@ async fn proxy_ws_to_tunnel(
             }
         }
 
-        if let Ok(close) = (Frame::WsClose { req_id }).encode() {
-            let _ = session.outbound_tx.send(close).await;
-        }
-        session.close_ws(req_id);
         to_public.abort();
     })
 }

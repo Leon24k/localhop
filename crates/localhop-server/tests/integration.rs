@@ -2081,3 +2081,39 @@ async fn public_client_that_leaves_before_the_response_cancels_the_request() {
         .unwrap();
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn public_client_that_leaves_during_a_websocket_upgrade_closes_the_stream() {
+    let (relay, _state) = spawn_relay(Config::default()).await;
+    let (_ws_tx, mut ws_rx, _) =
+        connect_raw_agent(relay, "ws-gone-early", Some(PROTOCOL_VERSION)).await;
+
+    let public = open_public_request(
+        relay,
+        format!(
+            "GET /t/ws-gone-early/ws HTTP/1.1\r\nHost: {relay}\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        ),
+    )
+    .await;
+    let req_id = loop {
+        if let Frame::WsOpen(open) = next_frame(&mut ws_rx).await {
+            break open.req_id;
+        }
+    };
+
+    // The public client gives up before the local app has accepted the WebSocket.
+    drop(public);
+    let closed = async {
+        loop {
+            if let Frame::WsClose { req_id: id } = next_frame(&mut ws_rx).await {
+                return id;
+            }
+        }
+    };
+    let closed = tokio::time::timeout(Duration::from_secs(5), closed)
+        .await
+        .expect("the client was never told that the websocket has no public side");
+    assert_eq!(closed, req_id);
+}
