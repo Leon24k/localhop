@@ -284,6 +284,7 @@ async fn run_reconnect_loop(
 ) {
     let base_backoff = Duration::from_millis(400);
     let mut backoff = base_backoff;
+    let mut hint_shown = false;
 
     loop {
         let outcome = run_session(
@@ -317,6 +318,12 @@ async fn run_reconnect_loop(
                     backoff = base_backoff;
                 }
                 eprintln!("  \x1b[31m! Connection error:\x1b[0m {err}");
+                if !was_connected && !hint_shown {
+                    hint_shown = true;
+                    for line in connection_hint(&ws_url).lines() {
+                        eprintln!("  \x1b[90m  {line}\x1b[0m");
+                    }
+                }
                 println!("  \x1b[90m  Retrying in {}ms…\x1b[0m", backoff.as_millis());
             }
         }
@@ -681,6 +688,47 @@ fn normalize_ws_url(input: &str) -> String {
     }
 }
 
+/// What to try when the relay cannot be reached, shown once per tunnel.
+///
+/// `localhop 3000` with no `--server` targets a relay on this machine, which a new
+/// user has usually not started yet, so that case gets its own instructions.
+fn connection_hint(ws_url: &str) -> String {
+    let host = ws_url
+        .split_once("://")
+        .map_or(ws_url, |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let is_local =
+        host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]");
+    if is_local {
+        let port = host.rsplit_once(':').map_or("8080", |(_, port)| port);
+        format!(
+            "No relay is listening on this machine. Start one in another terminal:\n    localhop-server --port {port}\nOr use a relay you deployed:\n    localhop <port> --server https://your-relay.example.com"
+        )
+    } else {
+        format!(
+            "Check that the relay is running and that the --server URL is correct.\nHealth check: {}",
+            health_url(ws_url)
+        )
+    }
+}
+
+/// HTTP(S) health endpoint that belongs to a relay WebSocket URL.
+fn health_url(ws_url: &str) -> String {
+    let http = if let Some(rest) = ws_url.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = ws_url.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        ws_url.to_string()
+    };
+    match http.strip_suffix("/_localhop/ws") {
+        Some(base) => format!("{base}/_localhop/health"),
+        None => http,
+    }
+}
+
 fn now_micros() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -690,7 +738,39 @@ fn now_micros() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_ws_url;
+    use super::{connection_hint, health_url, normalize_ws_url};
+
+    #[test]
+    fn connection_hint_explains_how_to_get_a_relay() {
+        let local = connection_hint("ws://127.0.0.1:8080/_localhop/ws");
+        assert!(local.contains("localhop-server --port 8080"), "{local}");
+        assert!(local.contains("--server"), "{local}");
+
+        let custom_port = connection_hint("ws://localhost:9000/_localhop/ws");
+        assert!(
+            custom_port.contains("localhop-server --port 9000"),
+            "{custom_port}"
+        );
+
+        let remote = connection_hint("wss://hop.example.com/_localhop/ws");
+        assert!(!remote.contains("localhop-server --port"), "{remote}");
+        assert!(
+            remote.contains("https://hop.example.com/_localhop/health"),
+            "{remote}"
+        );
+    }
+
+    #[test]
+    fn health_url_follows_the_relay_scheme() {
+        assert_eq!(
+            health_url("ws://127.0.0.1:8080/_localhop/ws"),
+            "http://127.0.0.1:8080/_localhop/health"
+        );
+        assert_eq!(
+            health_url("wss://hop.example.com/_localhop/ws"),
+            "https://hop.example.com/_localhop/health"
+        );
+    }
 
     #[test]
     fn normalizes_relay_urls() {
