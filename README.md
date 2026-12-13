@@ -72,6 +72,7 @@ Most commercial tunnels enforce monthly request caps, browser interstitial warni
 1. **Single Persistent Multiplexed Tunnel:** Concurrent public HTTP requests share one WebSocket connection via `u64` stream IDs (`req_id`)—zero repeated TCP/TLS handshakes per asset or API call.
 2. **Zero-Copy Binary Body Frames:** Control headers use compact tagged frames, while streaming request/response body chunks are encoded as `[1B tag][8B req_id][raw Bytes]` with zero string copying or base64 inflation.
 3. **Pooled Local Forwarding:** `localhop` maintains a `TCP_NODELAY` keep-alive Hyper HTTP/1.1 connection pool to your local dev server and emits continuous `Ping`/`Pong` RTT telemetry.
+4. **Per-Stream Flow Control:** Every streamed body has its own 1 MiB credit window (`WindowUpdate` frames, HTTP/2 style). A visitor on a slow connection, or a local app that reads an upload slowly, pauses only its own stream. Every other request on the tunnel keeps moving, and the relay never buffers more than one window per stream.
 
 ---
 
@@ -319,6 +320,8 @@ localhop/
 - [x] **Offline webhook fixtures** & automatic **`gzip`/`deflate` body decoding** in the Live Inspector
 - [x] Edge **HTTP Basic Auth**, **per-IP rate limiting**, **stream cancellation (`Frame::Cancel`)**, and **multi-tunnel `localhop.toml`**
 - [x] Automated **GitHub Release**, **Homebrew formula**, **crates.io**, and **npm** tag pipeline
+- [x] **Per-stream flow control** and **protocol version negotiation** (old and new CLIs and relays interoperate)
+- [ ] Flow control for proxied **WebSocket** messages (HTTP bodies are covered today)
 - [ ] Optional **QUIC (`quinn`)** transport (`--quic`) for 0-RTT UDP tunneling on VPS hosts
 - [ ] Optional **Ed25519 keypair auth**
 

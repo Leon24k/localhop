@@ -931,8 +931,37 @@ localhop 3000</code></pre>
               <tr><td><code>0x10</code></td><td><code>Cancel</code></td><td><code>[tag][req_id: 8B BE]</code></td><td>Bidirectional</td></tr>
               <tr><td><code>0x11</code></td><td><code>RequestInline</code></td><td><code>[tag][req_id: 8B][binary headers][len: 4B][raw Bytes]</code></td><td>Relay &rarr; CLI</td></tr>
               <tr><td><code>0x12</code></td><td><code>ResponseInline</code></td><td><code>[tag][req_id: 8B][status: 2B][lat_us: 8B][binary headers][len: 4B][raw Bytes]</code></td><td>CLI &rarr; Relay</td></tr>
+              <tr><td><code>0x13</code></td><td><code>WindowUpdate</code></td><td><code>[tag][req_id: 8B BE][credit: 4B BE]</code></td><td>Bidirectional</td></tr>
             </tbody>
           </table>
+        </div>
+
+        <h3>Protocol Version Negotiation</h3>
+        <p>
+          The CLI sends its highest protocol version in the <code>Hello</code> frame (<code>protocol_version</code>). The relay answers with the version that it selected in the <code>Welcome</code> frame. Each side uses the highest version that both sides know. A peer that sends no version uses version <code>1</code>.
+        </p>
+        <ul>
+          <li><strong>Version 1:</strong> The original frame set. There is no flow control.</li>
+          <li><strong>Version 2:</strong> Adds the <code>WindowUpdate</code> frame and per-stream flow control.</li>
+        </ul>
+        <p>
+          An old CLI works with a new relay, and a new CLI works with an old relay. In these two cases the tunnel uses version <code>1</code>.
+        </p>
+
+        <h3>Per-Stream Flow Control</h3>
+        <p>
+          All requests of a tunnel share one WebSocket connection. Flow control makes sure that one slow stream does not stop the other streams.
+        </p>
+        <ul>
+          <li>Each streamed HTTP body has a credit window of <code>1 MiB</code>. The sender subtracts the size of each <code>RequestBody</code> or <code>ResponseBody</code> frame from the window.</li>
+          <li>When the window is empty, the sender waits. It sends no more body frames for that stream.</li>
+          <li>The receiver returns credit with a <code>WindowUpdate</code> frame after the final consumer reads the data. The final consumer is the public HTTP client for a response, and the local application for a request.</li>
+          <li>The sender splits body data into frames of <code>256 KiB</code> or less.</li>
+          <li>If a CLI sends more data than its credit, the relay cancels that stream. The other streams continue.</li>
+        </ul>
+        <div class="callout callout-note">
+          <span class="callout-title">Note</span>
+          <p>Flow control applies to HTTP request and response bodies. Inline frames (<code>16 KiB</code> or less) and WebSocket messages do not use credit.</p>
         </div>
       </section>
 

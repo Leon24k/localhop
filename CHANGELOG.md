@@ -6,7 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **One slow client no longer freezes a whole tunnel.** All HTTP streams of a tunnel share one WebSocket, and the relay waited on each stream's buffer while it read that socket. A public client that stopped reading a large download therefore blocked every other request on the same tunnel, and a local app that read an upload slowly did the same in the other direction. Streamed bodies now use per-stream flow control (see below), so a slow consumer pauses only its own stream.
+- **Abort signals are never dropped.** `Cancel` frames from the relay were sent with a non-blocking `try_send` and were lost when the outbound queue was full, which left the CLI streaming a response that nobody read. They are now always delivered.
+- **Unread uploads stop crossing the tunnel.** When the local app answers before it has read the whole request body, the relay stops forwarding the rest of that upload to the CLI.
+
 ### Added
+- **Per-stream flow control (`WindowUpdate`, tag `0x13`):** Each streamed request or response body has a `1 MiB` credit window, in the style of HTTP/2. The sender waits when the window is empty, and the receiver returns credit as the public client (or the local app) reads. The relay enforces the window: a client that sends past its credit loses only that stream, so relay memory per stream stays bounded. Body data is split into frames of at most `256 KiB`.
+- **Protocol version negotiation:** `Hello` and `Welcome` now carry `protocol_version` (currently `2`). Each side uses the highest version both know. A `0.3.x` CLI works with a new relay and a new CLI works with a `0.3.x` relay; those tunnels run without flow control. `GET /_localhop/health` reports the relay's `protocol_version`.
+- **End-to-end test suite:** The real CLI session loop now runs against the real relay in tests, covering stalled downloads, stalled uploads and 12 MiB bodies in both directions.
 - **Trusted proxy hop count (`--trusted-proxy-hops` / `LOCALHOP_TRUSTED_PROXY_HOPS`, default `1`):** With `--trust-proxy`, `localhop-server` now takes the client IP from the `X-Forwarded-For` entry that many positions from the right. Relays behind more than one proxy (for example a CDN and a load balancer) can now rate limit real clients instead of the nearest proxy. The resolved address and the full chain are logged at `debug` level when a tunnel connects.
 
 ### Security
