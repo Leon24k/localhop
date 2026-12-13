@@ -13,7 +13,9 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use localhop_protocol::{
-    Frame, Hello, ResponseHead, ResponseInline, WsOpened, format_basic_auth_header,
+    Frame, Hello, PROTOCOL_VERSION, ResponseHead, ResponseInline, Welcome, WsOpened,
+    flow::{MAX_BODY_CHUNK, STREAM_WINDOW, SendWindow},
+    format_basic_auth_header,
 };
 use localhop_server::{Config, build_router};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
@@ -441,6 +443,7 @@ async fn http_streaming_forwarded_headers_and_concurrency() {
             requested_id: Some("app1".into()),
             token: None,
             basic_auth: None,
+            protocol_version: None,
         },
     )
     .await
@@ -540,6 +543,7 @@ async fn auth_token_and_max_tunnels_and_duplicate_id() {
             requested_id: Some("one".into()),
             token: Some("wrong".into()),
             basic_auth: None,
+            protocol_version: None,
         },
     )
     .await
@@ -554,6 +558,7 @@ async fn auth_token_and_max_tunnels_and_duplicate_id() {
             requested_id: Some("one".into()),
             token: Some("top-secret".into()),
             basic_auth: None,
+            protocol_version: None,
         },
     )
     .await
@@ -568,6 +573,7 @@ async fn auth_token_and_max_tunnels_and_duplicate_id() {
             requested_id: Some("two".into()),
             token: Some("top-secret".into()),
             basic_auth: None,
+            protocol_version: None,
         },
     )
     .await
@@ -593,6 +599,7 @@ async fn basic_auth_edge_enforcement_and_subdomain_routing() {
             requested_id: Some("demo".into()),
             token: None,
             basic_auth: Some("dev:pass123".into()),
+            protocol_version: None,
         },
     )
     .await
@@ -638,6 +645,7 @@ async fn websocket_passthrough_text_and_binary() {
             requested_id: Some("wstest".into()),
             token: None,
             basic_auth: None,
+            protocol_version: None,
         },
     )
     .await
@@ -687,6 +695,7 @@ async fn rejects_oversized_request_body() {
             requested_id: Some("lim".into()),
             token: None,
             basic_auth: None,
+            protocol_version: None,
         },
     )
     .await
@@ -720,6 +729,7 @@ async fn rewrites_relative_location_in_path_mode_and_enforces_rate_limit() {
             requested_id: Some("redir".into()),
             token: None,
             basic_auth: None,
+            protocol_version: None,
         },
     )
     .await
@@ -781,6 +791,7 @@ async fn emits_cancel_frame_when_public_client_drops_stream_early() {
                 requested_id: Some("canceltest".into()),
                 token: None,
                 basic_auth: None,
+                protocol_version: None,
             })
             .encode()
             .unwrap(),
@@ -870,6 +881,7 @@ async fn streamed_over_limit_upload_returns_413_and_cancels_upstream() {
                 requested_id: Some("streamlim".into()),
                 token: None,
                 basic_auth: None,
+                protocol_version: None,
             })
             .encode()
             .unwrap(),
@@ -958,6 +970,7 @@ async fn aborted_upstream_response_and_tunnel_disconnect_fail_public_body() {
                     requested_id: Some("abortresp".into()),
                     token: None,
                     basic_auth: None,
+                    protocol_version: None,
                 })
                 .encode()
                 .unwrap(),
@@ -1041,6 +1054,7 @@ async fn aborted_upstream_response_and_tunnel_disconnect_fail_public_body() {
                     requested_id: Some("droptunnel".into()),
                     token: None,
                     basic_auth: None,
+                    protocol_version: None,
                 })
                 .encode()
                 .unwrap(),
@@ -1127,6 +1141,7 @@ async fn xff_spoofing_blocked_without_trust_proxy_and_uses_last_with_trust_proxy
                 requested_id: Some("notrust".into()),
                 token: None,
                 basic_auth: None,
+                protocol_version: None,
             },
         )
         .await
@@ -1193,6 +1208,7 @@ async fn xff_spoofing_blocked_without_trust_proxy_and_uses_last_with_trust_proxy
                 requested_id: Some("trust".into()),
                 token: None,
                 basic_auth: None,
+                protocol_version: None,
             },
         )
         .await
@@ -1245,6 +1261,7 @@ async fn per_ip_tunnel_cap_rejects_excess_and_frees_slot_on_disconnect() {
             requested_id: Some("cap1".into()),
             token: None,
             basic_auth: None,
+            protocol_version: None,
         },
     )
     .await
@@ -1256,6 +1273,7 @@ async fn per_ip_tunnel_cap_rejects_excess_and_frees_slot_on_disconnect() {
             requested_id: Some("cap2".into()),
             token: None,
             basic_auth: None,
+            protocol_version: None,
         },
     )
     .await
@@ -1270,6 +1288,7 @@ async fn per_ip_tunnel_cap_rejects_excess_and_frees_slot_on_disconnect() {
             requested_id: Some("cap3".into()),
             token: None,
             basic_auth: None,
+            protocol_version: None,
         },
     )
     .await
@@ -1297,6 +1316,7 @@ async fn per_ip_tunnel_cap_rejects_excess_and_frees_slot_on_disconnect() {
             requested_id: Some("cap3".into()),
             token: None,
             basic_auth: None,
+            protocol_version: None,
         },
     )
     .await
@@ -1335,4 +1355,362 @@ async fn tunnel_registration_respects_per_ip_rate_limiter() {
         saw_429,
         "expected HTTP 429 when exceeding rate_limit_rps on /_localhop/ws"
     );
+}
+
+type AgentSink = futures_util::stream::SplitSink<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    TungMsg,
+>;
+type AgentSource = futures_util::stream::SplitStream<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+>;
+
+/// Opens a tunnel as a hand-driven agent, so a test controls every frame it sends.
+async fn connect_raw_agent(
+    relay: SocketAddr,
+    id: &str,
+    protocol_version: Option<u32>,
+) -> (AgentSink, AgentSource, Welcome) {
+    let (ws_stream, _) = connect_async(format!("ws://{relay}/_localhop/ws"))
+        .await
+        .unwrap();
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    ws_tx
+        .send(TungMsg::Binary(
+            Frame::Hello(Hello {
+                requested_id: Some(id.into()),
+                token: None,
+                basic_auth: None,
+                protocol_version,
+            })
+            .encode()
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let welcome = match ws_rx.next().await {
+        Some(Ok(TungMsg::Binary(raw))) => match Frame::decode(raw).unwrap() {
+            Frame::Welcome(w) => w,
+            other => panic!("expected Welcome, got {other:?}"),
+        },
+        other => panic!("expected Welcome, got {other:?}"),
+    };
+    (ws_tx, ws_rx, welcome)
+}
+
+async fn send_frame(ws_tx: &mut AgentSink, frame: Frame) {
+    ws_tx
+        .send(TungMsg::Binary(frame.encode().unwrap()))
+        .await
+        .unwrap();
+}
+
+async fn next_frame(ws_rx: &mut AgentSource) -> Frame {
+    loop {
+        match ws_rx.next().await {
+            Some(Ok(TungMsg::Binary(raw))) => return Frame::decode(raw).unwrap(),
+            Some(Ok(_)) => continue,
+            other => panic!("tunnel closed while waiting for a frame: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn welcome_reports_the_negotiated_protocol_version() {
+    let (relay, _state) = spawn_relay(Config::default()).await;
+
+    let (_tx, _rx, legacy) = connect_raw_agent(relay, "legacy-client", None).await;
+    assert_eq!(legacy.protocol_version, Some(1));
+
+    let (_tx, _rx, current) =
+        connect_raw_agent(relay, "current-client", Some(PROTOCOL_VERSION)).await;
+    assert_eq!(current.protocol_version, Some(PROTOCOL_VERSION));
+
+    // A client from the future is answered with the newest revision the relay knows.
+    let (_tx, _rx, future) = connect_raw_agent(relay, "future-client", Some(999)).await;
+    assert_eq!(future.protocol_version, Some(PROTOCOL_VERSION));
+}
+
+#[tokio::test]
+async fn download_credit_is_returned_as_the_public_client_reads() {
+    const TOTAL: usize = 6 * 1024 * 1024;
+    const CHUNK: usize = 64 * 1024;
+
+    let (relay, _state) = spawn_relay(Config::default()).await;
+    let (mut ws_tx, mut ws_rx, _) =
+        connect_raw_agent(relay, "flow-download", Some(PROTOCOL_VERSION)).await;
+
+    let public = tokio::spawn(async move {
+        let req = Request::builder()
+            .uri(format!("http://{relay}/t/flow-download/big"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = http_client().request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.into_body().collect().await.unwrap().to_bytes()
+    });
+
+    let req_id = match next_frame(&mut ws_rx).await {
+        Frame::RequestHead(head) => head.req_id,
+        other => panic!("expected RequestHead, got {other:?}"),
+    };
+    send_frame(
+        &mut ws_tx,
+        Frame::ResponseHead(ResponseHead {
+            req_id,
+            status: 200,
+            headers: vec![],
+            local_latency_us: 1,
+        }),
+    )
+    .await;
+
+    // A well-behaved client: it sends only what the window allows. Six windows of
+    // data can only get through if the relay keeps returning credit.
+    let window = SendWindow::new();
+    let credit_window = window.clone();
+    let credits = tokio::spawn(async move {
+        loop {
+            if let Frame::WindowUpdate { req_id: id, credit } = next_frame(&mut ws_rx).await {
+                assert_eq!(id, req_id);
+                credit_window.grant(credit);
+            }
+        }
+    });
+
+    let sender = async {
+        let mut sent = 0usize;
+        while sent < TOTAL {
+            window.reserve(CHUNK).await.unwrap();
+            let chunk = Bytes::from(vec![(sent / CHUNK) as u8; CHUNK]);
+            send_frame(&mut ws_tx, Frame::ResponseBody { req_id, chunk }).await;
+            sent += CHUNK;
+        }
+        send_frame(&mut ws_tx, Frame::ResponseEnd { req_id }).await;
+    };
+    tokio::time::timeout(Duration::from_secs(20), sender)
+        .await
+        .expect("relay stopped returning credit: the download stalled");
+
+    let body = tokio::time::timeout(Duration::from_secs(20), public)
+        .await
+        .expect("public client did not receive the whole body")
+        .unwrap();
+    assert_eq!(body.len(), TOTAL);
+    for (i, chunk) in body.chunks(CHUNK).enumerate() {
+        assert!(
+            chunk.iter().all(|b| *b == i as u8),
+            "chunk {i} arrived corrupted or out of order"
+        );
+    }
+    credits.abort();
+}
+
+#[tokio::test]
+async fn client_that_ignores_the_window_loses_only_that_stream() {
+    const CHUNK: usize = 64 * 1024;
+    const FLOOD: usize = 64 * 1024 * 1024;
+
+    let (relay, _state) = spawn_relay(Config::default()).await;
+    let (mut ws_tx, mut ws_rx, _) =
+        connect_raw_agent(relay, "flow-flood", Some(PROTOCOL_VERSION)).await;
+
+    // The public client takes the response head and then reads nothing.
+    let req = Request::builder()
+        .uri(format!("http://{relay}/t/flow-flood/big"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let stalled_client = http_client();
+    let stalled = tokio::spawn(async move { stalled_client.request(req).await.unwrap() });
+
+    let req_id = match next_frame(&mut ws_rx).await {
+        Frame::RequestHead(head) => head.req_id,
+        other => panic!("expected RequestHead, got {other:?}"),
+    };
+    send_frame(
+        &mut ws_tx,
+        Frame::ResponseHead(ResponseHead {
+            req_id,
+            status: 200,
+            headers: vec![],
+            local_latency_us: 1,
+        }),
+    )
+    .await;
+    let stalled_resp = stalled.await.unwrap();
+    assert_eq!(stalled_resp.status(), StatusCode::OK);
+
+    // Flood far past the window without waiting for any credit.
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let reader = tokio::spawn(async move {
+        loop {
+            if let Frame::Cancel { req_id: id } = next_frame(&mut ws_rx).await {
+                let _ = cancel_tx.send(id);
+                return ws_rx;
+            }
+        }
+    });
+    let chunk = Bytes::from(vec![7u8; CHUNK]);
+    for _ in 0..FLOOD / CHUNK {
+        send_frame(
+            &mut ws_tx,
+            Frame::ResponseBody {
+                req_id,
+                chunk: chunk.clone(),
+            },
+        )
+        .await;
+    }
+    let cancelled = tokio::time::timeout(Duration::from_secs(20), cancel_rx)
+        .await
+        .expect("relay kept buffering a stream that ignored its window")
+        .unwrap();
+    assert_eq!(cancelled, req_id);
+    let mut ws_rx = reader.await.unwrap();
+
+    // The stalled download ends in an error, never as a short but "complete" body.
+    let body = tokio::time::timeout(Duration::from_secs(20), stalled_resp.into_body().collect())
+        .await
+        .expect("aborted download never finished");
+    assert!(body.is_err(), "a flooded stream must fail, not end cleanly");
+
+    // The tunnel itself is still healthy.
+    let healthy = tokio::spawn(async move {
+        let req = Request::builder()
+            .uri(format!("http://{relay}/t/flow-flood/ping"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = http_client().request(req).await.unwrap();
+        (
+            resp.status(),
+            resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+    });
+    let next_id = loop {
+        if let Frame::RequestHead(head) = next_frame(&mut ws_rx).await {
+            break head.req_id;
+        }
+    };
+    send_frame(
+        &mut ws_tx,
+        Frame::ResponseInline(ResponseInline {
+            req_id: next_id,
+            status: 200,
+            headers: vec![],
+            local_latency_us: 1,
+            body: Bytes::from_static(b"pong"),
+        }),
+    )
+    .await;
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), healthy)
+        .await
+        .expect("tunnel stopped serving requests after one stream was cancelled")
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"pong");
+}
+
+#[tokio::test]
+async fn upload_waits_for_stream_credit_from_the_client() {
+    const TOTAL: usize = 3 * 1024 * 1024;
+    let window = STREAM_WINDOW as usize;
+
+    let (relay, _state) = spawn_relay(Config::default()).await;
+    let (mut ws_tx, mut ws_rx, _) =
+        connect_raw_agent(relay, "flow-upload", Some(PROTOCOL_VERSION)).await;
+
+    let public = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("http://{relay}/t/flow-upload/upload"))
+            .body(Full::new(Bytes::from(vec![9u8; TOTAL])))
+            .unwrap();
+        http_client().request(req).await.unwrap().status()
+    });
+
+    let req_id = match next_frame(&mut ws_rx).await {
+        Frame::RequestHead(head) => {
+            assert!(head.has_body);
+            head.req_id
+        }
+        other => panic!("expected RequestHead, got {other:?}"),
+    };
+
+    // No credit returned yet. The relay uses up the window (it stops when the next
+    // frame no longer fits) and must then send nothing more.
+    let mut received = 0usize;
+    let mut idle = Duration::from_secs(10);
+    while let Ok(frame) = tokio::time::timeout(idle, next_frame(&mut ws_rx)).await {
+        match frame {
+            Frame::RequestBody { req_id: id, chunk } => {
+                assert_eq!(id, req_id);
+                received += chunk.len();
+            }
+            other => panic!("unexpected frame before any credit: {other:?}"),
+        }
+        if received > window - MAX_BODY_CHUNK {
+            idle = Duration::from_millis(300);
+        }
+    }
+    assert!(
+        received > window - MAX_BODY_CHUNK,
+        "only {received} bytes arrived, the window was never used up"
+    );
+    assert!(
+        received <= window,
+        "relay sent {received} bytes without credit, window is {window}"
+    );
+    assert!(
+        TOTAL - received >= window,
+        "test needs the upload to be held back"
+    );
+
+    // Return credit as a consumer would, and the rest arrives.
+    send_frame(
+        &mut ws_tx,
+        Frame::WindowUpdate {
+            req_id,
+            credit: received as u32,
+        },
+    )
+    .await;
+    let finished = async {
+        loop {
+            match next_frame(&mut ws_rx).await {
+                Frame::RequestBody { chunk, .. } => {
+                    received += chunk.len();
+                    send_frame(
+                        &mut ws_tx,
+                        Frame::WindowUpdate {
+                            req_id,
+                            credit: chunk.len() as u32,
+                        },
+                    )
+                    .await;
+                }
+                Frame::RequestEnd { req_id: id } => {
+                    assert_eq!(id, req_id);
+                    break;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), finished)
+        .await
+        .expect("upload did not resume after credit was returned");
+    assert_eq!(received, TOTAL);
+
+    send_frame(
+        &mut ws_tx,
+        Frame::ResponseInline(ResponseInline {
+            req_id,
+            status: 201,
+            headers: vec![],
+            local_latency_us: 1,
+            body: Bytes::new(),
+        }),
+    )
+    .await;
+    assert_eq!(public.await.unwrap(), StatusCode::CREATED);
 }

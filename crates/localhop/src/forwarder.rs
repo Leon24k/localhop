@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderName, HeaderValue, Method, Request};
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -9,7 +10,9 @@ use hyper_util::{
 };
 use localhop_protocol::{
     Frame, INLINE_BODY_LIMIT, RequestHead, RequestInline, ResponseHead, ResponseInline, WsOpen,
-    WsOpened, is_hop_by_hop_header,
+    WsOpened,
+    flow::{SendWindow, StreamReceiver, split_body},
+    is_hop_by_hop_header,
 };
 use std::{
     io,
@@ -32,6 +35,74 @@ use crate::{
 };
 
 type StreamingBody = StreamBody<ReceiverStream<Result<HyperFrame<Bytes>, io::Error>>>;
+
+/// Flow-control state shared by every stream of one relay session.
+///
+/// A streamed response may only send as many body bytes as the relay has granted
+/// credit for. The relay grants credit as the public client reads, so a slow client
+/// pauses its own response here instead of filling the tunnel for everyone.
+#[derive(Clone, Default)]
+pub struct TunnelFlow {
+    /// Send-side credit per streamed response. `None` when the relay is too old for
+    /// flow control, in which case bodies are sent without waiting.
+    windows: Option<Arc<DashMap<u64, Arc<SendWindow>>>>,
+}
+
+impl TunnelFlow {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            windows: enabled.then(|| Arc::new(DashMap::new())),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.windows.is_some()
+    }
+
+    /// Applies a `WindowUpdate` from the relay.
+    pub fn grant(&self, req_id: u64, credit: u32) {
+        if let Some(windows) = &self.windows
+            && let Some(window) = windows.get(&req_id)
+        {
+            window.grant(credit);
+        }
+    }
+
+    /// Wakes every response that waits for credit. Used when the session ends.
+    pub fn close_all(&self) {
+        if let Some(windows) = &self.windows {
+            for entry in windows.iter() {
+                entry.value().close();
+            }
+            windows.clear();
+        }
+    }
+
+    fn open(&self, req_id: u64) -> Option<ResponseWindow> {
+        let windows = self.windows.clone()?;
+        let window = SendWindow::new();
+        windows.insert(req_id, window.clone());
+        Some(ResponseWindow {
+            windows,
+            req_id,
+            credit: window,
+        })
+    }
+}
+
+/// Credit for one streamed response. Unregisters itself when the response task
+/// finishes or is aborted by a `Cancel` from the relay.
+struct ResponseWindow {
+    windows: Arc<DashMap<u64, Arc<SendWindow>>>,
+    req_id: u64,
+    credit: Arc<SendWindow>,
+}
+
+impl Drop for ResponseWindow {
+    fn drop(&mut self) {
+        self.windows.remove(&self.req_id);
+    }
+}
 
 pub struct LocalForwarder {
     host: String,
@@ -129,6 +200,7 @@ impl LocalForwarder {
         inline: RequestInline,
         outbound_tx: mpsc::Sender<Bytes>,
         hub: Option<Arc<InspectorHub>>,
+        flow: TunnelFlow,
     ) {
         let started = Instant::now();
         let req_id = inline.req_id;
@@ -194,6 +266,7 @@ impl LocalForwarder {
             None,
             outbound_tx,
             hub,
+            &flow,
         )
         .await;
     }
@@ -202,9 +275,10 @@ impl LocalForwarder {
     pub async fn forward_tunnel_request(
         &self,
         head: RequestHead,
-        req_body_rx: Option<mpsc::Receiver<Result<Bytes, io::Error>>>,
+        req_body_rx: Option<StreamReceiver<Result<Bytes, io::Error>>>,
         outbound_tx: mpsc::Sender<Bytes>,
         hub: Option<Arc<InspectorHub>>,
+        flow: TunnelFlow,
     ) {
         let started = Instant::now();
         let req_id = head.req_id;
@@ -246,10 +320,20 @@ impl LocalForwarder {
             Some(mut body_rx) => {
                 let (upstream_tx, upstream_rx) =
                     mpsc::channel::<Result<HyperFrame<Bytes>, io::Error>>(32);
+                let credit_tx = flow.enabled().then(|| outbound_tx.clone());
                 let task = tokio::spawn(async move {
                     let mut preview = Vec::new();
                     let mut total_bytes = 0usize;
                     while let Some(item) = body_rx.recv().await {
+                        // Hand the consumed bytes back to the relay so it can send more.
+                        // The bounded channel to the local app below is what slows this
+                        // loop down when the app reads slowly.
+                        if let Some(credit_tx) = &credit_tx
+                            && let Some(credit) = body_rx.take_credit()
+                            && let Ok(update) = (Frame::WindowUpdate { req_id, credit }).encode()
+                        {
+                            let _ = credit_tx.send(update).await;
+                        }
                         match item {
                             Ok(chunk) => {
                                 total_bytes += chunk.len();
@@ -294,6 +378,7 @@ impl LocalForwarder {
             req_preview_task,
             outbound_tx,
             hub,
+            &flow,
         )
         .await;
     }
@@ -413,6 +498,7 @@ impl LocalForwarder {
         req_preview_task: Option<tokio::task::JoinHandle<(Vec<u8>, usize)>>,
         outbound_tx: mpsc::Sender<Bytes>,
         hub: Option<Arc<InspectorHub>>,
+        flow: &TunnelFlow,
     ) {
         let capture = hub.is_some();
 
@@ -511,6 +597,7 @@ impl LocalForwarder {
                         let mut total_bytes = 0usize;
                         let mut stream_err: Option<String> = None;
                         let mut outbound_closed = false;
+                        let window = flow.open(req_id);
                         let body_stream = resp.body_mut();
                         while let Some(frame_res) = body_stream.frame().await {
                             match frame_res {
@@ -524,14 +611,28 @@ impl LocalForwarder {
                                                 (MAX_PREVIEW_BYTES - preview.len()).min(data.len());
                                             preview.extend_from_slice(&data[..take]);
                                         }
-                                        if let Ok(bytes) = (Frame::ResponseBody {
-                                            req_id,
-                                            chunk: data,
-                                        })
-                                        .encode()
-                                            && outbound_tx.send(bytes).await.is_err()
-                                        {
-                                            outbound_closed = true;
+                                        for part in split_body(data) {
+                                            // Wait for the relay to have room for this
+                                            // stream. Not reading the local socket here
+                                            // is what slows the local app down in turn.
+                                            if let Some(window) = &window
+                                                && window.credit.reserve(part.len()).await.is_err()
+                                            {
+                                                outbound_closed = true;
+                                                break;
+                                            }
+                                            if let Ok(bytes) = (Frame::ResponseBody {
+                                                req_id,
+                                                chunk: part,
+                                            })
+                                            .encode()
+                                                && outbound_tx.send(bytes).await.is_err()
+                                            {
+                                                outbound_closed = true;
+                                                break;
+                                            }
+                                        }
+                                        if outbound_closed {
                                             break;
                                         }
                                     }
@@ -1078,6 +1179,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamed_response_waits_for_credit_from_the_relay() {
+        use localhop_protocol::flow::{MAX_BODY_CHUNK, STREAM_WINDOW};
+        const TOTAL: usize = 3 * 1024 * 1024;
+
+        let mut raw = format!("HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\n\r\n").into_bytes();
+        raw.extend(std::iter::repeat_n(b'x', TOTAL));
+        let port = spawn_raw_http_server(Box::leak(raw.into_boxed_slice())).await;
+
+        let chaos = ChaosController::new(ChaosConfig::default());
+        let fwd = LocalForwarder::new("127.0.0.1".into(), port, false, true, vec![], chaos);
+        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(4096);
+        let flow = TunnelFlow::new(true);
+
+        let task = {
+            let flow = flow.clone();
+            tokio::spawn(async move {
+                fwd.forward_tunnel_request(
+                    RequestHead {
+                        req_id: 3,
+                        method: "GET".into(),
+                        path_and_query: "/big".into(),
+                        headers: vec![],
+                        has_body: false,
+                    },
+                    None,
+                    out_tx,
+                    None,
+                    flow,
+                )
+                .await;
+            })
+        };
+
+        // The relay returns no credit. The forwarder uses up the window (it stops
+        // when the next frame no longer fits) and must then send nothing more.
+        let window = STREAM_WINDOW as usize;
+        let mut sent = 0usize;
+        let mut idle = Duration::from_secs(10);
+        while let Ok(Some(raw)) = tokio::time::timeout(idle, out_rx.recv()).await {
+            match Frame::decode(raw).unwrap() {
+                Frame::ResponseHead(head) => assert_eq!(head.status, 200),
+                Frame::ResponseBody { req_id: 3, chunk } => sent += chunk.len(),
+                other => panic!("unexpected frame before any credit: {other:?}"),
+            }
+            if sent > window - MAX_BODY_CHUNK {
+                idle = Duration::from_millis(300);
+            }
+        }
+        assert!(
+            sent > window - MAX_BODY_CHUNK,
+            "only {sent} bytes arrived, the window was never used up"
+        );
+        assert!(
+            sent <= window,
+            "sent {sent} bytes without credit, window is {window}"
+        );
+        assert!(!task.is_finished(), "response must still be waiting");
+
+        // Credit comes back as the public client reads, and the rest follows.
+        flow.grant(3, sent as u32);
+        let mut ended = false;
+        while let Ok(Some(raw)) = tokio::time::timeout(Duration::from_secs(10), out_rx.recv()).await
+        {
+            match Frame::decode(raw).unwrap() {
+                Frame::ResponseBody { chunk, .. } => {
+                    sent += chunk.len();
+                    flow.grant(3, chunk.len() as u32);
+                }
+                Frame::ResponseEnd { req_id: 3 } => {
+                    ended = true;
+                    break;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        assert!(ended, "response did not finish after credit was returned");
+        assert_eq!(sent, TOTAL);
+
+        task.await.unwrap();
+        assert!(
+            flow.windows.as_ref().unwrap().is_empty(),
+            "finished response left its window registered"
+        );
+    }
+
+    #[tokio::test]
     async fn inline_body_read_error_sends_502_and_records_inspector_error() {
         // Content-Length says 100 bytes (inline-eligible), but server closes after 2 bytes.
         let port = spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi").await;
@@ -1097,6 +1284,7 @@ mod tests {
             None,
             out_tx,
             Some(hub.clone()),
+            TunnelFlow::default(),
         )
         .await;
 
@@ -1139,6 +1327,7 @@ mod tests {
             None,
             out_tx,
             Some(hub.clone()),
+            TunnelFlow::default(),
         )
         .await;
 

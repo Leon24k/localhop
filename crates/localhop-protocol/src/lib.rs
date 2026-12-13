@@ -2,8 +2,27 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub mod flow;
+
 /// Maximum payload size (16 KiB) eligible for single-frame inline transport.
 pub const INLINE_BODY_LIMIT: usize = 16 * 1024;
+
+/// Wire protocol revision spoken by this build.
+///
+/// * `1`: the original framing. Peers that predate versioning send no version at all.
+/// * `2`: adds per-stream flow control ([`Frame::WindowUpdate`], see [`flow`]).
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// First revision in which both peers use per-stream flow control.
+pub const FLOW_CONTROL_VERSION: u32 = 2;
+
+/// Revision to use with a peer that announced `peer_version` in its handshake.
+///
+/// Both sides pick the highest revision they both know, so a new CLI keeps working
+/// with an old relay and the other way around.
+pub fn negotiate_version(peer_version: Option<u32>) -> u32 {
+    peer_version.unwrap_or(1).clamp(1, PROTOCOL_VERSION)
+}
 
 /// Compact binary frame tags for zero-overhead multiplexed tunneling.
 ///
@@ -31,21 +50,28 @@ pub mod tag {
     pub const CANCEL: u8 = 0x10;
     pub const REQUEST_INLINE: u8 = 0x11;
     pub const RESPONSE_INLINE: u8 = 0x12;
+    pub const WINDOW_UPDATE: u8 = 0x13;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Hello {
     pub requested_id: Option<String>,
     pub token: Option<String>,
     /// Optional HTTP Basic Auth credential in `user:pass` format enforced at the relay edge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basic_auth: Option<String>,
+    /// Highest protocol revision the client speaks. Absent on clients older than revision 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Welcome {
     pub tunnel_id: String,
     pub public_url: String,
+    /// Protocol revision the relay chose for this tunnel. Absent on relays older than revision 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +176,12 @@ pub enum Frame {
     Cancel {
         req_id: u64,
     },
+    /// Returns `credit` bytes of flow-control window for the body of stream `req_id`
+    /// to the peer that sends it. Only used from protocol revision 2.
+    WindowUpdate {
+        req_id: u64,
+        credit: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -212,6 +244,13 @@ impl Frame {
             } => Ok(encode_ws_message(*req_id, *is_binary, payload)),
             Frame::WsClose { req_id } => Ok(encode_u64(tag::WS_CLOSE, *req_id)),
             Frame::Cancel { req_id } => Ok(encode_u64(tag::CANCEL, *req_id)),
+            Frame::WindowUpdate { req_id, credit } => {
+                let mut buf = BytesMut::with_capacity(13);
+                buf.put_u8(tag::WINDOW_UPDATE);
+                buf.put_u64(*req_id);
+                buf.put_u32(*credit);
+                Ok(buf.freeze())
+            }
         }
     }
 
@@ -271,6 +310,13 @@ impl Frame {
             tag::CANCEL => Ok(Frame::Cancel {
                 req_id: decode_u64(&payload)?,
             }),
+            tag::WINDOW_UPDATE => {
+                let mut c = Cursor::new(&payload);
+                Ok(Frame::WindowUpdate {
+                    req_id: c.read_u64()?,
+                    credit: c.read_u32()?,
+                })
+            }
             other => Err(CodecError::UnknownTag(other)),
         }
     }
@@ -832,10 +878,12 @@ mod tests {
                 requested_id: Some("my-app".into()),
                 token: Some("t0ken".into()),
                 basic_auth: None,
+                protocol_version: Some(PROTOCOL_VERSION),
             }),
             Frame::Welcome(Welcome {
                 tunnel_id: "my-app".into(),
                 public_url: "https://hop.example.com/t/my-app".into(),
+                protocol_version: Some(PROTOCOL_VERSION),
             }),
             Frame::Error(ProtocolErrorMsg {
                 message: "nope".into(),
@@ -896,7 +944,56 @@ mod tests {
             },
             Frame::WsClose { req_id: 8 },
             Frame::Cancel { req_id: 9 },
+            Frame::WindowUpdate {
+                req_id: 9,
+                credit: 524_288,
+            },
         ]
+    }
+
+    #[test]
+    fn handshake_stays_compatible_with_peers_that_send_no_version() {
+        // Exactly what a 0.3.x CLI and relay put on the wire.
+        let mut old_hello = vec![tag::HELLO];
+        old_hello.extend_from_slice(br#"{"requested_id":null,"token":null}"#);
+        match Frame::decode(Bytes::from(old_hello)).unwrap() {
+            Frame::Hello(h) => assert_eq!(h.protocol_version, None),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        let mut old_welcome = vec![tag::WELCOME];
+        old_welcome.extend_from_slice(br#"{"tunnel_id":"abc","public_url":"http://x/t/abc"}"#);
+        match Frame::decode(Bytes::from(old_welcome)).unwrap() {
+            Frame::Welcome(w) => assert_eq!(w.protocol_version, None),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        assert_eq!(negotiate_version(None), 1);
+        assert_eq!(negotiate_version(Some(0)), 1);
+        assert_eq!(negotiate_version(Some(1)), 1);
+        assert_eq!(negotiate_version(Some(2)), 2);
+        assert_eq!(negotiate_version(Some(99)), PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn roundtrip_window_update() {
+        let encoded = Frame::WindowUpdate {
+            req_id: 5,
+            credit: 65_536,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(encoded.len(), 13);
+        assert!(matches!(
+            Frame::decode(encoded.clone()).unwrap(),
+            Frame::WindowUpdate {
+                req_id: 5,
+                credit: 65_536
+            }
+        ));
+        assert!(matches!(
+            Frame::decode(encoded.slice(..12)),
+            Err(CodecError::TruncatedFrame)
+        ));
     }
 
     /// Small deterministic PRNG so the fuzz-style tests need no extra dependency
@@ -958,7 +1055,7 @@ mod tests {
             // Fully random payload behind every known tag (and a few unknown ones).
             let len = (rng.next() % 96) as usize;
             let mut random = Vec::with_capacity(len + 1);
-            random.push((rng.next() % 0x16) as u8);
+            random.push((rng.next() % 0x18) as u8);
             random.extend((0..len).map(|_| rng.next() as u8));
             let _ = Frame::decode(Bytes::from(random));
         }

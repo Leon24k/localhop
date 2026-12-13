@@ -7,7 +7,11 @@ use bytes::Bytes;
 use clap::Parser;
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
-use localhop_protocol::{Frame, Hello};
+use localhop_protocol::{
+    FLOW_CONTROL_VERSION, Frame, Hello, PROTOCOL_VERSION,
+    flow::{Push, StreamSender, stream_channel},
+    negotiate_version,
+};
 use std::{
     io,
     path::PathBuf,
@@ -22,7 +26,7 @@ use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 use crate::{
     chaos::{ChaosConfig, ChaosController},
     config::{TunnelSpec, load_config, parse_header_arg},
-    forwarder::LocalForwarder,
+    forwarder::{LocalForwarder, TunnelFlow},
     inspector::{InspectorHub, start_inspector_server},
 };
 
@@ -344,6 +348,7 @@ async fn run_session(
         requested_id,
         token,
         basic_auth,
+        protocol_version: Some(PROTOCOL_VERSION),
     })
     .encode()
     {
@@ -425,7 +430,10 @@ async fn run_session(
     println!("  \x1b[90m────────────────────────────────────────────────────────\x1b[0m");
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(512);
-    let in_flight_http: Arc<DashMap<u64, mpsc::Sender<Result<Bytes, io::Error>>>> =
+    // An old relay sends no version: it has no flow control, so do not use it either.
+    let flow_control = negotiate_version(welcome.protocol_version) >= FLOW_CONTROL_VERSION;
+    let flow = TunnelFlow::new(flow_control);
+    let in_flight_http: Arc<DashMap<u64, StreamSender<Result<Bytes, io::Error>>>> =
         Arc::new(DashMap::new());
     let in_flight_http_tasks: Arc<DashMap<u64, AbortHandle>> = Arc::new(DashMap::new());
     let in_flight_ws: Arc<DashMap<u64, mpsc::Sender<(bool, Bytes)>>> = Arc::new(DashMap::new());
@@ -503,8 +511,10 @@ async fn run_session(
                     let out = outbound_tx.clone();
                     let hub_clone = hub.clone();
                     let task_map = in_flight_http_tasks.clone();
+                    let flow = flow.clone();
                     let handle = tokio::spawn(async move {
-                        fwd.forward_inline_request(inline, out, hub_clone).await;
+                        fwd.forward_inline_request(inline, out, hub_clone, flow)
+                            .await;
                         task_map.remove(&req_id);
                     });
                     in_flight_http_tasks.insert(req_id, handle.abort_handle());
@@ -512,7 +522,7 @@ async fn run_session(
                 Ok(Frame::RequestHead(head)) => {
                     let req_id = head.req_id;
                     let body_rx = if head.has_body {
-                        let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, io::Error>>(64);
+                        let (body_tx, body_rx) = stream_channel::<Result<Bytes, io::Error>>();
                         in_flight_http.insert(req_id, body_tx);
                         Some(body_rx)
                     } else {
@@ -525,8 +535,9 @@ async fn run_session(
                     let body_map = in_flight_http.clone();
                     let task_map = in_flight_http_tasks.clone();
                     let has_body = head.has_body;
+                    let flow = flow.clone();
                     let handle = tokio::spawn(async move {
-                        fwd.forward_tunnel_request(head, body_rx, out, hub_clone)
+                        fwd.forward_tunnel_request(head, body_rx, out, hub_clone, flow)
                             .await;
                         if has_body {
                             body_map.remove(&req_id);
@@ -538,8 +549,17 @@ async fn run_session(
                 Ok(Frame::RequestBody { req_id, chunk }) => {
                     let tx = in_flight_http.get(&req_id).map(|e| e.value().clone());
                     if let Some(tx) = tx {
-                        let _ = tx.send(Ok(chunk)).await;
+                        let len = chunk.len();
+                        // With flow control the relay stays inside the stream window, so
+                        // this never waits. Without it, waiting here is the only way to
+                        // slow an upload down to the speed of the local app.
+                        if tx.push(Ok(chunk), len) == Ok(Push::Overrun) && !flow_control {
+                            tx.wait_for_room().await;
+                        }
                     }
+                }
+                Ok(Frame::WindowUpdate { req_id, credit }) => {
+                    flow.grant(req_id, credit);
                 }
                 Ok(Frame::RequestEnd { req_id }) => {
                     in_flight_http.remove(&req_id);
@@ -549,10 +569,13 @@ async fn run_session(
                         abort_handle.abort();
                     }
                     if let Some((_, tx)) = in_flight_http.remove(&req_id) {
-                        let _ = tx.try_send(Err(io::Error::new(
-                            io::ErrorKind::ConnectionAborted,
-                            "request cancelled by relay",
-                        )));
+                        let _ = tx.push(
+                            Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "request cancelled by relay",
+                            )),
+                            0,
+                        );
                     }
                 }
                 Ok(Frame::WsOpen(open)) => {
@@ -621,12 +644,16 @@ async fn run_session(
     }
     in_flight_http_tasks.clear();
     for entry in in_flight_http.iter() {
-        let _ = entry.value().try_send(Err(io::Error::new(
-            io::ErrorKind::ConnectionReset,
-            "relay session closed",
-        )));
+        let _ = entry.value().push(
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "relay session closed",
+            )),
+            0,
+        );
     }
     in_flight_http.clear();
+    flow.close_all();
     in_flight_ws.clear();
     outcome
 }

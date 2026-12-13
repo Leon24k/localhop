@@ -591,6 +591,7 @@ dependencies = [
  "bytes",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

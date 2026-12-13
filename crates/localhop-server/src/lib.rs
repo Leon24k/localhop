@@ -15,9 +15,13 @@ use dashmap::DashMap;
 use futures_util::{SinkExt, Stream, StreamExt};
 use http_body_util::BodyExt;
 use localhop_protocol::{
-    Frame, Hello, INLINE_BODY_LIMIT, ProtocolErrorMsg, RequestHead, RequestInline, ResponseHead,
-    ResponseInline, Welcome, WsOpen, WsOpened, constant_time_eq, format_basic_auth_header,
-    is_hop_by_hop_header, is_valid_tunnel_id,
+    FLOW_CONTROL_VERSION, Frame, Hello, INLINE_BODY_LIMIT, PROTOCOL_VERSION, ProtocolErrorMsg,
+    RequestHead, RequestInline, ResponseHead, ResponseInline, Welcome, WsOpen, WsOpened,
+    constant_time_eq,
+    flow::{
+        Push, STREAM_WINDOW, SendWindow, StreamReceiver, StreamSender, split_body, stream_channel,
+    },
+    format_basic_auth_header, is_hop_by_hop_header, is_valid_tunnel_id, negotiate_version,
 };
 use rand::Rng;
 use serde::Serialize;
@@ -32,11 +36,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
-use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, info, warn};
 
 const OUTBOUND_CHANNEL_CAPACITY: usize = 512;
-const BODY_CHANNEL_CAPACITY: usize = 64;
 const WS_CHANNEL_CAPACITY: usize = 128;
 const MAX_TRACKED_RATE_LIMIT_IPS: usize = 10_000;
 const RELAY_LANDING_HTML: &str = include_str!("landing.html");
@@ -204,16 +206,18 @@ impl IpRateLimiter {
     }
 }
 
+type BodyItem = Result<Bytes, std::io::Error>;
+
 enum IncomingResponse {
     /// Single-frame small response (`<= 16 KiB`): zero streaming channel allocation.
     Inline(ResponseInline),
     /// Multi-frame streamed response (large files, SSE, chunked bodies).
-    Streamed(ResponseHead, mpsc::Receiver<Result<Bytes, std::io::Error>>),
+    Streamed(ResponseHead, StreamReceiver<BodyItem>),
 }
 
 enum PendingHttp {
     AwaitingHead(oneshot::Sender<IncomingResponse>),
-    Streaming(mpsc::Sender<Result<Bytes, std::io::Error>>),
+    Streaming(StreamSender<BodyItem>),
 }
 
 struct PendingWs {
@@ -227,36 +231,94 @@ struct TunnelSession {
     pending_ws: DashMap<u64, PendingWs>,
     next_req_id: AtomicU64,
     expected_basic_auth: Option<String>,
+    /// True when the client negotiated per-stream flow control (protocol revision 2+).
+    flow_control: bool,
+    /// Send-side credit for request bodies that are being uploaded to the client.
+    upload_windows: DashMap<u64, Arc<SendWindow>>,
 }
 
 impl TunnelSession {
-    fn new(outbound_tx: mpsc::Sender<Bytes>, basic_auth: Option<String>) -> Self {
+    fn new(
+        outbound_tx: mpsc::Sender<Bytes>,
+        basic_auth: Option<String>,
+        flow_control: bool,
+    ) -> Self {
         Self {
             outbound_tx,
             pending_http: DashMap::new(),
             pending_ws: DashMap::new(),
             next_req_id: AtomicU64::new(1),
             expected_basic_auth: basic_auth.map(|creds| format_basic_auth_header(&creds)),
+            flow_control,
+            upload_windows: DashMap::new(),
         }
+    }
+
+    /// Queues a small control frame from a context that cannot wait.
+    ///
+    /// A lost `Cancel` leaves the client working for nobody and a lost `WindowUpdate`
+    /// stalls a stream for good, so a full outbound queue hands the frame to a task
+    /// instead of dropping it.
+    fn send_control(&self, frame: Frame) {
+        let Ok(bytes) = frame.encode() else {
+            return;
+        };
+        if let Err(mpsc::error::TrySendError::Full(bytes)) = self.outbound_tx.try_send(bytes)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let outbound_tx = self.outbound_tx.clone();
+            runtime.spawn(async move {
+                let _ = outbound_tx.send(bytes).await;
+            });
+        }
+    }
+
+    /// Stops the upload of a request body: nobody will read the rest of it.
+    fn close_upload(&self, req_id: u64) {
+        if let Some((_, window)) = self.upload_windows.remove(&req_id) {
+            window.close();
+        }
+    }
+
+    /// Forgets a request that ended without a response from the tunnel.
+    fn abandon(&self, req_id: u64) {
+        self.pending_http.remove(&req_id);
+        self.close_upload(req_id);
     }
 }
 
 /// Streams body chunks from a tunnel and automatically sends `Frame::Cancel`
 /// if the public HTTP client disconnects before `ResponseEnd`.
+///
+/// Each chunk handed to the public connection frees room in the stream window, and
+/// that credit goes back to the client so it can send more. A public client that
+/// stops reading therefore pauses only its own stream.
 struct CancelOnDropStream {
-    inner: ReceiverStream<Result<Bytes, std::io::Error>>,
+    inner: StreamReceiver<BodyItem>,
     session: Arc<TunnelSession>,
     req_id: u64,
     completed: bool,
 }
 
 impl Stream for CancelOnDropStream {
-    type Item = Result<Bytes, std::io::Error>;
+    type Item = BodyItem;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let res = Pin::new(&mut self.inner).poll_next(cx);
-        if matches!(res, Poll::Ready(None | Some(Err(_)))) {
-            self.completed = true;
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let res = this.inner.poll_recv(cx);
+        match &res {
+            Poll::Ready(None | Some(Err(_))) => this.completed = true,
+            Poll::Ready(Some(Ok(_))) => {
+                if this.session.flow_control
+                    && let Some(credit) = this.inner.take_credit()
+                {
+                    this.session.send_control(Frame::WindowUpdate {
+                        req_id: this.req_id,
+                        credit,
+                    });
+                }
+            }
+            Poll::Pending => {}
         }
         res
     }
@@ -264,15 +326,12 @@ impl Stream for CancelOnDropStream {
 
 impl Drop for CancelOnDropStream {
     fn drop(&mut self) {
+        self.session.close_upload(self.req_id);
         if !self.completed {
             self.session.pending_http.remove(&self.req_id);
-            if let Ok(bytes) = (Frame::Cancel {
+            self.session.send_control(Frame::Cancel {
                 req_id: self.req_id,
-            })
-            .encode()
-            {
-                let _ = self.session.outbound_tx.try_send(bytes);
-            }
+            });
         }
     }
 }
@@ -369,6 +428,7 @@ struct HealthResponse {
     subdomain_routing: bool,
     auth_required: bool,
     rate_limit_rps: u32,
+    protocol_version: u32,
 }
 
 pub fn build_router(config: Config) -> (Router, Arc<AppState>) {
@@ -410,6 +470,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         subdomain_routing: state.config.base_domain.is_some(),
         auth_required: state.config.auth_token.is_some(),
         rate_limit_rps: state.config.rate_limit_rps,
+        protocol_version: PROTOCOL_VERSION,
     })
 }
 
@@ -569,9 +630,11 @@ async fn handle_tunnel_socket(
     }
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(OUTBOUND_CHANNEL_CAPACITY);
+    let protocol_version = negotiate_version(hello.protocol_version);
     let session = Arc::new(TunnelSession::new(
         outbound_tx.clone(),
         hello.basic_auth.clone(),
+        protocol_version >= FLOW_CONTROL_VERSION,
     ));
 
     let tunnel_id = match register_tunnel(&state, hello, session.clone()) {
@@ -584,11 +647,17 @@ async fn handle_tunnel_socket(
     slot_guard.tunnel_id = Some(tunnel_id.clone());
 
     let public_url = build_public_url(&tunnel_id, &inferred_base, &state.config);
-    info!(tunnel_id = %tunnel_id, public_url = %public_url, "tunnel connected");
+    info!(
+        tunnel_id = %tunnel_id,
+        public_url = %public_url,
+        protocol_version,
+        "tunnel connected"
+    );
 
     let welcome = Frame::Welcome(Welcome {
         tunnel_id: tunnel_id.clone(),
         public_url,
+        protocol_version: Some(protocol_version),
     });
     if let Ok(bytes) = welcome.encode()
         && ws_tx.send(Message::Binary(bytes)).await.is_err()
@@ -639,6 +708,7 @@ async fn handle_tunnel_socket(
         match next_msg {
             Message::Binary(raw) => match Frame::decode(raw) {
                 Ok(Frame::ResponseInline(inline)) => {
+                    session.close_upload(inline.req_id);
                     if let Some((_, PendingHttp::AwaitingHead(tx))) =
                         session.pending_http.remove(&inline.req_id)
                     {
@@ -650,7 +720,7 @@ async fn handle_tunnel_socket(
                     if let Some((_, PendingHttp::AwaitingHead(tx))) =
                         session.pending_http.remove(&req_id)
                     {
-                        let (body_tx, body_rx) = mpsc::channel(BODY_CHANNEL_CAPACITY);
+                        let (body_tx, body_rx) = stream_channel();
                         session
                             .pending_http
                             .insert(req_id, PendingHttp::Streaming(body_tx));
@@ -664,30 +734,61 @@ async fn handle_tunnel_socket(
                         PendingHttp::Streaming(tx) => Some(tx.clone()),
                         PendingHttp::AwaitingHead(_) => None,
                     });
-                    if let Some(tx) = body_tx
-                        && tx.send(Ok(chunk)).await.is_err()
-                    {
-                        session.pending_http.remove(&req_id);
+                    if let Some(tx) = body_tx {
+                        let len = chunk.len();
+                        let outcome = tx.push(Ok(chunk), len);
+                        let broke_window = session.flow_control
+                            && (outcome == Ok(Push::Overrun) || len > STREAM_WINDOW as usize);
+                        match outcome {
+                            Ok(_) if broke_window => {
+                                // The client sent past its credit. Fail this one stream
+                                // so the relay never buffers more than a window for it.
+                                warn!(
+                                    tunnel_id = %tunnel_id,
+                                    req_id,
+                                    "client ignored the stream flow-control window"
+                                );
+                                session.pending_http.remove(&req_id);
+                                let _ = tx.push(
+                                    Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "tunnel client ignored the flow-control window",
+                                    )),
+                                    0,
+                                );
+                                session.send_control(Frame::Cancel { req_id });
+                            }
+                            // A client without flow control can only be slowed down by
+                            // not reading its socket, which pauses the whole tunnel.
+                            Ok(Push::Overrun) => tx.wait_for_room().await,
+                            Ok(Push::Queued) => {}
+                            Err(_) => {
+                                session.pending_http.remove(&req_id);
+                            }
+                        }
                     }
                 }
                 Ok(Frame::ResponseEnd { req_id }) => {
                     session.pending_http.remove(&req_id);
+                    session.close_upload(req_id);
                 }
                 Ok(Frame::Cancel { req_id }) => {
+                    session.close_upload(req_id);
                     if let Some((_, PendingHttp::Streaming(body_tx))) =
                         session.pending_http.remove(&req_id)
                     {
-                        let err = std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "upstream response aborted",
+                        let _ = body_tx.push(
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "upstream response aborted",
+                            )),
+                            0,
                         );
-                        if let Err(mpsc::error::TrySendError::Full(item)) =
-                            body_tx.try_send(Err(err))
-                        {
-                            tokio::spawn(async move {
-                                let _ = body_tx.send(item).await;
-                            });
-                        }
+                    }
+                }
+                Ok(Frame::WindowUpdate { req_id, credit }) => {
+                    if let Some(window) = session.upload_windows.get(&req_id) {
+                        window.grant(credit);
                     }
                 }
                 Ok(Frame::WsOpened(opened)) => {
@@ -732,21 +833,22 @@ async fn handle_tunnel_socket(
     drop(slot_guard);
     for entry in session.pending_http.iter() {
         if let PendingHttp::Streaming(body_tx) = entry.value() {
-            let err = std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "tunnel disconnected mid-response",
+            // Queued behind the chunks that already arrived, so the public client
+            // sees an aborted body instead of a short one that looks complete.
+            let _ = body_tx.push(
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "tunnel disconnected mid-response",
+                )),
+                0,
             );
-            // A slow public client usually has a full buffer here; the error must
-            // still arrive after the buffered chunks, or the body ends cleanly.
-            if let Err(mpsc::error::TrySendError::Full(item)) = body_tx.try_send(Err(err)) {
-                let body_tx = body_tx.clone();
-                tokio::spawn(async move {
-                    let _ = body_tx.send(item).await;
-                });
-            }
         }
     }
     session.pending_http.clear();
+    for entry in session.upload_windows.iter() {
+        entry.value().close();
+    }
+    session.upload_windows.clear();
     session.pending_ws.clear();
     writer_handle.abort();
     info!(tunnel_id = %tunnel_id, "tunnel disconnected");
@@ -1042,6 +1144,84 @@ enum UploadError {
     ReadError,
 }
 
+/// Streams a public request body to the tunnel client as `RequestBody` frames.
+///
+/// With flow control the task waits for stream credit before each frame, so a local
+/// app that reads slowly holds back only this upload. When the response finishes
+/// first the window is closed: the rest of the body is then read and thrown away,
+/// which lets the public client finish its upload and read the response instead of
+/// getting a connection reset.
+async fn pump_upload(
+    session: &TunnelSession,
+    req_id: u64,
+    mut body: Body,
+    window: Option<Arc<SendWindow>>,
+    max_body: u64,
+    err_tx: oneshot::Sender<UploadError>,
+) {
+    let outbound_tx = &session.outbound_tx;
+    let mut streamed: u64 = 0;
+    let mut discarding = false;
+
+    while let Some(frame_res) = body.frame().await {
+        let data = match frame_res {
+            Ok(frame) => match frame.into_data() {
+                Ok(data) if !data.is_empty() => data,
+                _ => continue,
+            },
+            Err(_) => {
+                if !discarding {
+                    if let Ok(cancel) = (Frame::Cancel { req_id }).encode() {
+                        let _ = outbound_tx.send(cancel).await;
+                    }
+                    let _ = err_tx.send(UploadError::ReadError);
+                }
+                return;
+            }
+        };
+
+        streamed = streamed.saturating_add(data.len() as u64);
+        if streamed > max_body {
+            if !discarding {
+                if let Ok(cancel) = (Frame::Cancel { req_id }).encode() {
+                    let _ = outbound_tx.send(cancel).await;
+                }
+                let _ = err_tx.send(UploadError::PayloadTooLarge);
+            }
+            return;
+        }
+        if discarding {
+            if outbound_tx.is_closed() {
+                // The tunnel is gone, so there is no response to wait for either.
+                return;
+            }
+            continue;
+        }
+
+        for part in split_body(data) {
+            if let Some(window) = &window
+                && window.reserve(part.len()).await.is_err()
+            {
+                discarding = true;
+                break;
+            }
+            if let Ok(bytes) = (Frame::RequestBody {
+                req_id,
+                chunk: part,
+            })
+            .encode()
+                && outbound_tx.send(bytes).await.is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    if !discarding && let Ok(end) = (Frame::RequestEnd { req_id }).encode() {
+        let _ = outbound_tx.send(end).await;
+    }
+}
+
 async fn proxy_to_tunnel(
     state: Arc<AppState>,
     tunnel_id: &str,
@@ -1106,7 +1286,7 @@ async fn proxy_to_tunnel(
 
     let peer_ip = peer_addr.map(|ip| ip.to_string());
 
-    let (parts, mut body) = req.into_parts();
+    let (parts, body) = req.into_parts();
     let headers =
         collect_forwarded_headers(&parts.headers, peer_ip, tunnel_id, state.config.trust_proxy);
     let method = parts.method.as_str().to_string();
@@ -1209,47 +1389,16 @@ async fn proxy_to_tunnel(
         let (err_tx, err_rx) = oneshot::channel();
         upload_err_rx = Some(err_rx);
 
-        let outbound_tx = session.outbound_tx.clone();
+        let window = session.flow_control.then(|| {
+            let window = SendWindow::new();
+            session.upload_windows.insert(req_id, window.clone());
+            window
+        });
+        let upload_session = session.clone();
         let max_body = state.config.max_body_bytes;
         tokio::spawn(async move {
-            let mut streamed: u64 = 0;
-            while let Some(frame_res) = body.frame().await {
-                match frame_res {
-                    Ok(frame) => {
-                        if let Ok(data) = frame.into_data()
-                            && !data.is_empty()
-                        {
-                            streamed = streamed.saturating_add(data.len() as u64);
-                            if streamed > max_body {
-                                if let Ok(cancel) = (Frame::Cancel { req_id }).encode() {
-                                    let _ = outbound_tx.send(cancel).await;
-                                }
-                                let _ = err_tx.send(UploadError::PayloadTooLarge);
-                                return;
-                            }
-                            if let Ok(bytes) = (Frame::RequestBody {
-                                req_id,
-                                chunk: data,
-                            })
-                            .encode()
-                                && outbound_tx.send(bytes).await.is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        if let Ok(cancel) = (Frame::Cancel { req_id }).encode() {
-                            let _ = outbound_tx.send(cancel).await;
-                        }
-                        let _ = err_tx.send(UploadError::ReadError);
-                        return;
-                    }
-                }
-            }
-            if let Ok(end) = (Frame::RequestEnd { req_id }).encode() {
-                let _ = outbound_tx.send(end).await;
-            }
+            pump_upload(&upload_session, req_id, body, window, max_body, err_tx).await;
+            upload_session.upload_windows.remove(&req_id);
         });
     }
 
@@ -1272,11 +1421,11 @@ async fn proxy_to_tunnel(
     let incoming = match tokio::time::timeout(timeout, wait_resp).await {
         Ok(Ok(Ok(resp))) => resp,
         Ok(Ok(Err(_))) => {
-            session.pending_http.remove(&req_id);
+            session.abandon(req_id);
             return (StatusCode::BAD_GATEWAY, "tunnel closed before response").into_response();
         }
         Ok(Err(UploadError::PayloadTooLarge)) => {
-            session.pending_http.remove(&req_id);
+            session.abandon(req_id);
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!(
@@ -1287,7 +1436,7 @@ async fn proxy_to_tunnel(
                 .into_response();
         }
         Ok(Err(UploadError::ReadError)) => {
-            session.pending_http.remove(&req_id);
+            session.abandon(req_id);
             return (
                 StatusCode::BAD_REQUEST,
                 "localhop: failed to read request body",
@@ -1295,10 +1444,8 @@ async fn proxy_to_tunnel(
                 .into_response();
         }
         Err(_) => {
-            session.pending_http.remove(&req_id);
-            if let Ok(cancel) = (Frame::Cancel { req_id }).encode() {
-                let _ = session.outbound_tx.try_send(cancel);
-            }
+            session.abandon(req_id);
+            session.send_control(Frame::Cancel { req_id });
             return (StatusCode::GATEWAY_TIMEOUT, "localhop: upstream timed out").into_response();
         }
     };
@@ -1331,7 +1478,7 @@ async fn proxy_to_tunnel(
                 total_us,
             );
             let stream = CancelOnDropStream {
-                inner: ReceiverStream::new(body_rx),
+                inner: body_rx,
                 session,
                 req_id,
                 completed: false,
