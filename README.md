@@ -169,7 +169,7 @@ curl -fsSL https://raw.githubusercontent.com/Leon24k/localhop/main/scripts/insta
 ## Quick Start
 
 ### Prerequisites
-- [Rust toolchain](https://rustup.rs) (`cargo`, stable 1.85+ / Edition 2024)
+- [Rust toolchain](https://rustup.rs) (`cargo`, stable 1.88+ / Edition 2024)
 
 ### Try Locally in 30 Seconds
 

@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **Benchmark covers more and samples more:** `./scripts/bench.sh` now sends `30,000` requests (was `3,000`) and adds a `512 MiB` streamed download, the path that uses multi-frame streaming and flow control. `BENCH_REQUESTS`, `BENCH_CONCURRENCY` and `BENCH_DOWNLOAD_MIB` change the run without a rebuild. All figures in the README and on the website were measured again with this version (median of three runs); the older figures came from several different versions.
+- **Minimum Rust version is declared and checked:** the crates now set `rust-version = "1.88"`, so `cargo install` on an older toolchain fails with a clear message instead of a syntax error. The docs said `1.85`, which never worked. CI checks the workspace on 1.88.
 - **Relay Docker image:** built with `--locked` from `Cargo.lock`, and runs as a non-root user.
 - **CI:** tests now also run on macOS and Windows, the shell installer and the npm wrapper are run against the latest release, and the relay Docker image is built and health-checked on every push.
 

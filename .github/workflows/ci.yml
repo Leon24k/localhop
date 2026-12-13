@@ -36,6 +36,20 @@ jobs:
       - name: Verify release build
         run: cargo build --release --workspace --bins
 
+  msrv:
+    name: Minimum supported Rust (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Keep in sync with rust-version in Cargo.toml.
+      - uses: dtolnay/rust-toolchain@1.88
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the workspace on the oldest supported toolchain
+        run: cargo check --workspace --all-targets --locked
+
   test-os:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

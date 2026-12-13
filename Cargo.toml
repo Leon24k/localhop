@@ -9,6 +9,8 @@ members = [
 [workspace.package]
 version = "0.3.1"
 edition = "2024"
+# The code uses `if let` chains, which are stable from Rust 1.88. CI checks this.
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/Leon24k/localhop"
 readme = "README.md"
