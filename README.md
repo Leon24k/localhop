@@ -266,7 +266,10 @@ Tunnels will automatically be issued clean subdomain URLs like `https://myapp.ho
 | `--max-body-bytes <B>` | `LOCALHOP_MAX_BODY_BYTES` | `52428800` | Maximum HTTP request body size (`50 MiB` default) |
 | `--idle-timeout-secs <S>` | `LOCALHOP_IDLE_TIMEOUT_SECS` | `45` | Evict dead/zombie tunnels after idle timeout |
 | `--rate-limit-rps <N>` | `LOCALHOP_RATE_LIMIT_RPS` | `0` | Per-IP HTTP and tunnel-registration rate limit in requests/sec (`0` = unlimited) |
-| `--trust-proxy` | `LOCALHOP_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` (last entry), `X-Forwarded-Host`, and `X-Forwarded-Proto` from a reverse proxy |
+| `--trust-proxy` | `LOCALHOP_TRUST_PROXY` | `false` | Trust `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` from a reverse proxy |
+| `--trusted-proxy-hops <N>` | `LOCALHOP_TRUSTED_PROXY_HOPS` | `1` | Number of trusted proxies in front of the relay. The client IP is the Nth `X-Forwarded-For` entry from the right |
+
+> **Check the hop count on your host.** Rate limits and per-IP tunnel caps use the client IP, so a wrong hop count puts every user in one bucket. Start the relay with `RUST_LOG=localhop_server=debug`, connect one tunnel, and read the `forwarded_for` list in the `tunnel client address resolved` log line. Count how many entries from the right are proxies (CDN edge, load balancer) and set `LOCALHOP_TRUSTED_PROXY_HOPS` to the position of your own address.
 
 ---
 

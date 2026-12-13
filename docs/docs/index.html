@@ -780,7 +780,13 @@
                 <td><code>--trust-proxy</code></td>
                 <td><code>LOCALHOP_TRUST_PROXY</code></td>
                 <td><code>false</code></td>
-                <td>Trusts <code>X-Forwarded-For</code> (last entry), <code>X-Forwarded-Host</code>, and <code>X-Forwarded-Proto</code> headers from a reverse proxy.</td>
+                <td>Trusts <code>X-Forwarded-For</code>, <code>X-Forwarded-Host</code>, and <code>X-Forwarded-Proto</code> headers from a reverse proxy.</td>
+              </tr>
+              <tr>
+                <td><code>--trusted-proxy-hops &lt;N&gt;</code></td>
+                <td><code>LOCALHOP_TRUSTED_PROXY_HOPS</code></td>
+                <td><code>1</code></td>
+                <td>Sets the number of trusted proxies in front of the relay. The client IP is the Nth <code>X-Forwarded-For</code> entry from the right.</td>
               </tr>
             </tbody>
           </table>

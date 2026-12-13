@@ -11,6 +11,11 @@ services:
         value: "100"
       - key: LOCALHOP_TRUST_PROXY
         value: "true"
+      # Number of proxies between the internet and this service. If rate limits
+      # hit every user at once, the value is too low: see "Check the hop count"
+      # in the README.
+      - key: LOCALHOP_TRUSTED_PROXY_HOPS
+        value: "1"
       # Optional: uncomment to lock your private relay behind a token
       # - key: LOCALHOP_AUTH_TOKEN
       #   generateValue: true

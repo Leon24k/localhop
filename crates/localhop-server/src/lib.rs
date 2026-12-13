@@ -95,6 +95,11 @@ pub struct Config {
     /// Trust X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Proto from a reverse proxy
     #[arg(long, env = "LOCALHOP_TRUST_PROXY", default_value_t = false)]
     pub trust_proxy: bool,
+
+    /// Number of trusted reverse proxies in front of the relay. With `--trust-proxy`,
+    /// the client IP is the Nth `X-Forwarded-For` entry counted from the right.
+    #[arg(long, env = "LOCALHOP_TRUSTED_PROXY_HOPS", default_value_t = 1)]
+    pub trusted_proxy_hops: usize,
 }
 
 impl Default for Config {
@@ -112,6 +117,19 @@ impl Default for Config {
             idle_timeout_secs: 45,
             rate_limit_rps: 0,
             trust_proxy: false,
+            trusted_proxy_hops: 1,
+        }
+    }
+}
+
+impl Config {
+    /// How many `X-Forwarded-For` entries, counted from the right, were appended by
+    /// proxies the operator trusts. Zero means the header is ignored.
+    fn proxy_hops(&self) -> usize {
+        if self.trust_proxy {
+            self.trusted_proxy_hops.max(1)
+        } else {
+            0
         }
     }
 }
@@ -404,7 +422,13 @@ async fn ws_handler(
     let peer_ip = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
-    let client_ip = extract_client_ip(&headers, peer_ip, state.config.trust_proxy);
+    let client_ip = extract_client_ip(&headers, peer_ip, state.config.proxy_hops());
+    debug!(
+        ?peer_ip,
+        ?client_ip,
+        forwarded_for = ?headers.get_all("x-forwarded-for").iter().collect::<Vec<_>>(),
+        "tunnel client address resolved"
+    );
     if let Some(limiter) = &state.rate_limiter
         && let Some(ip) = client_ip
         && !limiter.allow(ip)
@@ -879,20 +903,27 @@ fn unauthorized_basic_response() -> Response {
         .unwrap_or_else(|_| StatusCode::UNAUTHORIZED.into_response())
 }
 
+/// Resolves the address used for rate limiting and per-IP tunnel caps.
+///
+/// Each trusted proxy appends the address it received the connection from, so with
+/// `trusted_hops` proxies in front of the relay the client is the entry that many
+/// positions from the right. Everything further left was supplied by the client and
+/// can be forged. A chain that is too short or unparsable falls back to the peer.
 fn extract_client_ip(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
-    trust_proxy: bool,
+    trusted_hops: usize,
 ) -> Option<IpAddr> {
-    if trust_proxy
+    if trusted_hops > 0
         && let Some(ip) = headers
             .get_all("x-forwarded-for")
             .iter()
             .filter_map(|v| v.to_str().ok())
             .flat_map(|s| s.split(','))
             .map(str::trim)
-            .rfind(|s| !s.is_empty())
-            .and_then(|last| last.parse::<IpAddr>().ok())
+            .filter(|s| !s.is_empty())
+            .nth_back(trusted_hops - 1)
+            .and_then(|entry| entry.parse::<IpAddr>().ok())
     {
         return Some(ip);
     }
@@ -1024,7 +1055,7 @@ async fn proxy_to_tunnel(
         .map(|ci| ci.0.ip());
 
     if let Some(limiter) = &state.rate_limiter
-        && let Some(ip) = extract_client_ip(req.headers(), peer_addr, state.config.trust_proxy)
+        && let Some(ip) = extract_client_ip(req.headers(), peer_addr, state.config.proxy_hops())
         && !limiter.allow(ip)
     {
         return Response::builder()
@@ -1451,22 +1482,51 @@ mod tests {
         );
         let peer = Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
 
-        assert_eq!(extract_client_ip(&headers, peer, false), peer);
+        assert_eq!(extract_client_ip(&headers, peer, 0), peer);
         assert_eq!(
-            extract_client_ip(&headers, peer, true),
+            extract_client_ip(&headers, peer, 1),
             Some(IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2)))
         );
 
         // Multiple XFF headers: still uses the LAST value
         headers.append("x-forwarded-for", HeaderValue::from_static("3.3.3.3"));
         assert_eq!(
-            extract_client_ip(&headers, peer, true),
+            extract_client_ip(&headers, peer, 1),
             Some(IpAddr::V4(Ipv4Addr::new(3, 3, 3, 3)))
         );
 
         // Invalid last entry falls back to peer
         headers.append("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
-        assert_eq!(extract_client_ip(&headers, peer, true), peer);
+        assert_eq!(extract_client_ip(&headers, peer, 1), peer);
+    }
+
+    #[test]
+    fn extract_client_ip_counts_trusted_hops_from_the_right() {
+        // forged by client, real client, CDN edge, load balancer
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("6.6.6.6, 1.1.1.1, 2.2.2.2"),
+        );
+        headers.append("x-forwarded-for", HeaderValue::from_static("3.3.3.3"));
+        let peer = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        let ip = |a, b, c, d| Some(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
+
+        assert_eq!(extract_client_ip(&headers, peer, 1), ip(3, 3, 3, 3));
+        assert_eq!(extract_client_ip(&headers, peer, 2), ip(2, 2, 2, 2));
+        assert_eq!(extract_client_ip(&headers, peer, 3), ip(1, 1, 1, 1));
+
+        // A chain shorter than the configured hop count is not trusted at all.
+        assert_eq!(extract_client_ip(&headers, peer, 5), peer);
+
+        let mut cfg = Config::default();
+        assert_eq!(cfg.proxy_hops(), 0);
+        cfg.trust_proxy = true;
+        assert_eq!(cfg.proxy_hops(), 1);
+        cfg.trusted_proxy_hops = 0;
+        assert_eq!(cfg.proxy_hops(), 1);
+        cfg.trusted_proxy_hops = 3;
+        assert_eq!(cfg.proxy_hops(), 3);
     }
 
     #[test]

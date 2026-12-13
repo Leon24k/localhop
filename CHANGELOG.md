@@ -4,6 +4,14 @@ All notable changes to `localhop` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Trusted proxy hop count (`--trusted-proxy-hops` / `LOCALHOP_TRUSTED_PROXY_HOPS`, default `1`):** With `--trust-proxy`, `localhop-server` now takes the client IP from the `X-Forwarded-For` entry that many positions from the right. Relays behind more than one proxy (for example a CDN and a load balancer) can now rate limit real clients instead of the nearest proxy. The resolved address and the full chain are logged at `debug` level when a tunnel connects.
+
+### Security
+- **Frame decoder bounds:** `localhop-protocol` now checks the header count and inline body length against the bytes that remain in the frame before it reserves memory. Fuzz-style tests cover truncated, corrupted and random frames.
+
 ## [0.3.1] - 2026-12-13
 
 ### Fixed
