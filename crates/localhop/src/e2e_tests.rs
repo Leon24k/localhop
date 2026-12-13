@@ -4,6 +4,7 @@
 use crate::{
     chaos::{ChaosConfig, ChaosController},
     forwarder::LocalForwarder,
+    inspector::InspectorHub,
     run_reconnect_loop,
 };
 use axum::{
@@ -18,7 +19,8 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http::{Request, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Frame as HyperFrame;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
@@ -32,6 +34,7 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Notify, task::JoinHandle};
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message as TungMsg};
 
 const MIB: usize = 1024 * 1024;
@@ -80,6 +83,8 @@ async fn spawn_local_app(release_sink: Arc<Notify>) -> SocketAddr {
             }),
         )
         .route("/mirror", post(|body: Bytes| async move { body }))
+        // Answers at once and never reads the upload.
+        .route("/early", post(|| async { "early" }))
         .route(
             "/slow-sink",
             post(
@@ -174,10 +179,11 @@ async fn spawn_cuttable_link(relay: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<Jo
 }
 
 async fn start_tunnel(id: &str) -> Tunnel {
-    start_tunnel_with(id, ChaosConfig::default()).await
+    start_tunnel_with(id, ChaosConfig::default(), None).await
 }
 
-async fn start_tunnel_with(id: &str, chaos: ChaosConfig) -> Tunnel {
+/// `hub` switches the inspector on, as it is by default in the real CLI.
+async fn start_tunnel_with(id: &str, chaos: ChaosConfig, hub: Option<Arc<InspectorHub>>) -> Tunnel {
     let (relay_app, relay_state) = build_router(Config::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay = listener.local_addr().unwrap();
@@ -207,7 +213,7 @@ async fn start_tunnel_with(id: &str, chaos: ChaosConfig) -> Tunnel {
         None,
         None,
         forwarder,
-        None,
+        hub,
     ));
 
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -447,6 +453,7 @@ async fn chaos_faults_reach_the_public_client_only_on_the_configured_path() {
             path_prefix: "/big".into(),
             ..ChaosConfig::default()
         },
+        None,
     )
     .await;
 
@@ -468,4 +475,58 @@ async fn chaos_faults_reach_the_public_client_only_on_the_configured_path() {
         assert!(!parts.headers.contains_key("x-localhop-chaos"));
         assert_eq!(body, "world");
     }
+}
+
+/// A request body that the test feeds chunk by chunk.
+type FedBody = StreamBody<ReceiverStream<Result<HyperFrame<Bytes>, Infallible>>>;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn response_before_the_end_of_an_upload_still_finishes_the_request() {
+    let hub = InspectorHub::new("test".into(), "test".into());
+    let tunnel = start_tunnel_with("e2e-early", ChaosConfig::default(), Some(hub.clone())).await;
+
+    // The public client starts a streamed upload. The local app answers at once
+    // and never reads it.
+    let (chunks, body) = tokio::sync::mpsc::channel(4);
+    let client: Client<HttpConnector, FedBody> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("{}/early", tunnel.base))
+        .body(StreamBody::new(ReceiverStream::new(body)))
+        .unwrap();
+    let chunk = || Ok(HyperFrame::data(Bytes::from(vec![1u8; CHUNK])));
+    chunks.send(chunk()).await.unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(10), client.request(req))
+        .await
+        .expect("no response while the upload was still open")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let answer = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&answer[..], b"early");
+
+    // The client keeps uploading after it has the answer, then ends the body.
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if chunks.send(chunk()).await.is_err() {
+            break;
+        }
+    }
+    drop(chunks);
+
+    // The CLI must finish the request. The inspector record is the last thing it
+    // writes, so a request task that hangs never produces one.
+    let recorded = async {
+        loop {
+            let records = hub.records_snapshot_for_test().await;
+            if records.iter().any(|r| r.path_and_query == "/early") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), recorded)
+        .await
+        .expect("the CLI never finished a request that was answered before its upload ended");
+    assert_tunnel_responsive(&tunnel, "after an early response").await;
 }

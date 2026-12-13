@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -111,6 +111,26 @@ struct ResponseWindow {
 impl Drop for ResponseWindow {
     fn drop(&mut self) {
         self.windows.remove(&self.req_id);
+    }
+}
+
+/// The task that feeds a streamed request body to the local app.
+struct UploadTask {
+    /// Returns the start of the body for the inspector, and the bytes seen in total.
+    task: tokio::task::JoinHandle<(Vec<u8>, usize)>,
+    /// Tells the task that the response is finished. Dropping it does the same.
+    stop: oneshot::Sender<()>,
+}
+
+impl UploadTask {
+    /// Stops the upload and returns what the task saw of the request body.
+    ///
+    /// Call this only when the response is finished. From that point the relay
+    /// throws the rest of the request body away, so a task that still waits for
+    /// the next chunk would wait forever.
+    async fn finish(self) -> (Vec<u8>, usize) {
+        let _ = self.stop.send(());
+        self.task.await.unwrap_or_default()
     }
 }
 
@@ -331,10 +351,20 @@ impl LocalForwarder {
                 let (upstream_tx, upstream_rx) =
                     mpsc::channel::<Result<HyperFrame<Bytes>, io::Error>>(32);
                 let credit_tx = flow.enabled().then(|| outbound_tx.clone());
+                let (stop, mut stopped) = oneshot::channel::<()>();
                 let task = tokio::spawn(async move {
                     let mut preview = Vec::new();
                     let mut total_bytes = 0usize;
-                    while let Some(item) = body_rx.recv().await {
+                    loop {
+                        let item = tokio::select! {
+                            biased;
+                            // The response is finished: nobody needs the rest.
+                            _ = &mut stopped => break,
+                            item = body_rx.recv() => item,
+                        };
+                        let Some(item) = item else {
+                            break;
+                        };
                         // Hand the consumed bytes back to the relay so it can send more.
                         // The bounded channel to the local app below is what slows this
                         // loop down when the app reads slowly.
@@ -369,7 +399,10 @@ impl LocalForwarder {
                     let _ = send_inline_error(&outbound_tx, req_id, 500, "invalid request").await;
                     return;
                 };
-                (self.stream_client.request(http_req).await, Some(task))
+                (
+                    self.stream_client.request(http_req).await,
+                    Some(UploadTask { task, stop }),
+                )
             }
         };
 
@@ -505,7 +538,7 @@ impl LocalForwarder {
         started: Instant,
         chaos_delay_ms: u64,
         inline_req_preview: Option<(Vec<u8>, usize)>,
-        req_preview_task: Option<tokio::task::JoinHandle<(Vec<u8>, usize)>>,
+        req_preview_task: Option<UploadTask>,
         outbound_tx: mpsc::Sender<Bytes>,
         hub: Option<Arc<InspectorHub>>,
         flow: &TunnelFlow,
@@ -683,8 +716,8 @@ impl LocalForwarder {
                     let id = hub.next_record_id();
                     let (req_preview, req_bytes) = if let Some(p) = inline_req_preview {
                         p
-                    } else if let Some(t) = req_preview_task {
-                        t.await.unwrap_or_default()
+                    } else if let Some(upload) = req_preview_task {
+                        upload.finish().await
                     } else {
                         (Vec::new(), 0)
                     };
@@ -749,8 +782,8 @@ impl LocalForwarder {
                     let id = hub.next_record_id();
                     let (req_preview, req_bytes) = if let Some(p) = inline_req_preview {
                         p
-                    } else if let Some(t) = req_preview_task {
-                        t.await.unwrap_or_default()
+                    } else if let Some(upload) = req_preview_task {
+                        upload.finish().await
                     } else {
                         (Vec::new(), 0)
                     };
