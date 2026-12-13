@@ -1,5 +1,7 @@
 mod chaos;
 mod config;
+#[cfg(test)]
+mod e2e_tests;
 mod forwarder;
 mod inspector;
 
